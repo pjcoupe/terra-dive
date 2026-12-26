@@ -1,19 +1,23 @@
 ; ============================================================================
-; input.asm - 360-degree flight controls (QWERTY + Kempston) & heading physics
+; input.asm - Amphibious Hover / Submersible Controls (QWERTY + Kempston)
 ;
 ; Controls:
-;   R / Kempston Fire  : Throttle up   (cam_speed +)
-;   F                  : Throttle down (cam_speed -)
-;   W / Kempston Up    : Pitch down    (nose down, cam_pitch -, dive)
-;   S / Kempston Down  : Pitch up      (nose up,   cam_pitch +, climb)
-;   A / Kempston Left  : Bank left     (360-deg roll left,  holds angle)
-;   D / Kempston Right : Bank right    (360-deg roll right, holds angle)
-;   Q                  : Yaw left      (full 360-deg turn around!)
-;   E                  : Yaw right     (full 360-deg turn around!)
-;   N                  : Generate new random world seed on-the-fly
-;   SPACE              : Level wings & pitch (keeps current heading/location)
+;   W / Kempston Up    : Throttle forward (up to +40)
+;   S / Kempston Down  : Brake & reverse  (down to -4 = 1/10 max forward speed)
+;   A / Kempston Left  : Bank left  (max -45 deg = -32) & steer left
+;   D / Kempston Right : Bank right (max +45 deg = +32) & steer right
+;                        (auto-levels smoothly toward 0 when released)
+;   R                  : Raise altitude (climb / breach from underwater)
+;   F                  : Lower altitude (descend / dive underwater!)
+;   SPACE              : Full hover stop & level wings
+;   N                  : Generate new random world seed & re-bake 256x256 map
 ;   B                  : Toggle border-colour frame-time profiler
 ; ============================================================================
+
+MAX_FWD_SPEED       EQU 40
+MAX_REV_SPEED       EQU -4 & $FF        ; Signed -4 (1/10 of max forward speed 40)
+MAX_BANK_ANGLE      EQU 32              ; 32 / 256 * 360 = exact 45.0 degrees!
+HOVER_ALT_STEP      EQU 6               ; Smooth vertical rise/dive speed
 
 input_update:
         ; Read Kempston joystick (port $1F):
@@ -35,7 +39,13 @@ input_update:
         in      a, (PORT_ULA)
         ld      (key_row_asdfg), a
 
-        ; --- Bank (Roll) Left: A (row $FD, bit 0) or Kempston Left (bit 1) ---
+        ; Pitch is locked to 0 in hover mode (skips all 4 pitch trig multiplies/sphere!)
+        xor     a
+        ld      (cam_pitch), a
+
+        ; --- Bank Left: A (row $FD, bit 0) or Kempston Left (bit 1) ---
+        ;     Clamped to -32 (-45 deg)
+        ld      c, 0                    ; C = 1 if banking input active
         ld      a, (key_row_asdfg)
         bit     0, a
         jr      z, .do_bank_left
@@ -43,106 +53,127 @@ input_update:
         bit     1, a
         jr      z, .check_bank_right
 .do_bank_left:
+        ld      c, 1
         ld      a, (cam_roll)
-        sub     3                       ; 360-deg wrap, holds angle on release
+        sub     3
+        ; Clamp signed >= -32 ($E0): if negative (bit 7 set) and A < $E0 -> clamp $E0
+        bit     7, a
+        jr      z, .save_roll_l
+        cp      (-MAX_BANK_ANGLE) & $FF
+        jr      nc, .save_roll_l
+        ld      a, (-MAX_BANK_ANGLE) & $FF
+.save_roll_l:
         ld      (cam_roll), a
 
 .check_bank_right:
-        ; --- Bank (Roll) Right: D (row $FD, bit 2) or Kempston Right (bit 0) ---
+        ; --- Bank Right: D (row $FD, bit 2) or Kempston Right (bit 0) ---
+        ;     Clamped to +32 (+45 deg)
         ld      a, (key_row_asdfg)
         bit     2, a
         jr      z, .do_bank_right
         ld      a, (kemp_state)
         bit     0, a
-        jr      z, .check_pitch_down
+        jr      z, .check_auto_level
 .do_bank_right:
+        ld      c, 1
         ld      a, (cam_roll)
         add     a, 3
+        ; Clamp signed <= +32 ($20): if positive (bit 7 clear) and A > 32 -> clamp 32
+        bit     7, a
+        jr      nz, .save_roll_r
+        cp      MAX_BANK_ANGLE + 1
+        jr      c, .save_roll_r
+        ld      a, MAX_BANK_ANGLE
+.save_roll_r:
         ld      (cam_roll), a
 
-.check_pitch_down:
-        ; --- Pitch Down (nose down): W (row $FB, bit 1) or Kempston Up (bit 3) ---
-        ld      a, (key_row_qwert)
-        bit     1, a
-        jr      z, .do_pitch_down
-        ld      a, (kemp_state)
-        bit     3, a
-        jr      z, .check_pitch_up
-.do_pitch_down:
-        ld      a, (cam_pitch)          ; Signed -28..+28
-        cp      -28 & $FF
-        jr      z, .check_pitch_up
-        dec     a
-        ld      (cam_pitch), a
-
-.check_pitch_up:
-        ; --- Pitch Up (nose up): S (row $FD, bit 1) or Kempston Down (bit 2) ---
-        ld      a, (key_row_asdfg)
-        bit     1, a
-        jr      z, .do_pitch_up
-        ld      a, (kemp_state)
-        bit     2, a
-        jr      z, .check_yaw_left
-.do_pitch_up:
-        ld      a, (cam_pitch)
-        cp      28
-        jr      z, .check_yaw_left
-        inc     a
-        ld      (cam_pitch), a
-
-.check_yaw_left:
-        ; --- Yaw Left: Q (row $FB, bit 0) -> full 360-deg wrap (0..255) ---
-        ld      a, (key_row_qwert)
-        bit     0, a
-        jr      nz, .check_yaw_right
-        ld      a, (cam_yaw)
+.check_auto_level:
+        ; Smoothly auto-level wings toward 0 when neither A nor D is held
+        ld      a, c
+        or      a
+        jr      nz, .check_throttle_fwd
+        ld      a, (cam_roll)
+        or      a
+        jr      z, .check_throttle_fwd
+        bit     7, a
+        jr      nz, .level_from_neg
+        ; Positive roll -> decrease by 2 (clamp 0)
         sub     2
-        ld      (cam_yaw), a
-
-.check_yaw_right:
-        ; --- Yaw Right: E (row $FB, bit 2) -> full 360-deg wrap (0..255) ---
-        ld      a, (key_row_qwert)
-        bit     2, a
-        jr      nz, .check_throttle_up
-        ld      a, (cam_yaw)
+        bit     7, a
+        jr      z, .save_level
+        xor     a
+        jr      .save_level
+.level_from_neg:
+        ; Negative roll -> increase by 2 (clamp 0)
         add     a, 2
-        ld      (cam_yaw), a
+        bit     7, a
+        jr      nz, .save_level
+        xor     a
+.save_level:
+        ld      (cam_roll), a
 
-.check_throttle_up:
-        ; --- Throttle Up: R (row $FB, bit 3) or Kempston Fire (bit 4) ---
+.check_throttle_fwd:
+        ; --- Throttle Forward: W (row $FB, bit 1) or Kempston Up (bit 3) ---
         ld      a, (key_row_qwert)
-        bit     3, a
-        jr      z, .do_thr_up
+        bit     1, a
+        jr      z, .do_thr_fwd
         ld      a, (kemp_state)
-        bit     4, a
-        jr      z, .check_throttle_dn
-.do_thr_up:
+        bit     3, a
+        jr      z, .check_throttle_rev
+.do_thr_fwd:
         ld      a, (cam_throttle)
-        cp      44
-        jr      nc, .check_throttle_dn
+        ; Signed check: if A == MAX_FWD_SPEED (40) -> already max
+        cp      MAX_FWD_SPEED
+        jr      z, .check_throttle_rev
         inc     a
         ld      (cam_throttle), a
 
-.check_throttle_dn:
-        ; --- Throttle Down: F (row $FD, bit 3) ---
+.check_throttle_rev:
+        ; --- Brake / Reverse: S (row $FD, bit 1) or Kempston Down (bit 2) ---
+        ld      a, (key_row_asdfg)
+        bit     1, a
+        jr      z, .do_thr_rev
+        ld      a, (kemp_state)
+        bit     2, a
+        jr      z, .check_alt_up
+.do_thr_rev:
+        ld      a, (cam_throttle)
+        ; Signed check: if A == MAX_REV_SPEED (-4 = $FC) -> already max reverse
+        cp      MAX_REV_SPEED
+        jr      z, .check_alt_up
+        dec     a
+        ld      (cam_throttle), a
+
+.check_alt_up:
+        ; --- Raise Altitude: R (row $FB, bit 3) ---
+        ld      a, (key_row_qwert)
+        bit     3, a
+        jr      nz, .check_alt_dn
+        ld      hl, (cam_y)
+        ld      de, HOVER_ALT_STEP
+        add     hl, de
+        ld      (cam_y), hl
+
+.check_alt_dn:
+        ; --- Lower Altitude / Dive Underwater: F (row $FD, bit 3) ---
         ld      a, (key_row_asdfg)
         bit     3, a
         jr      nz, .check_space
-        ld      a, (cam_throttle)
-        or      a
-        jr      z, .check_space
-        dec     a
-        ld      (cam_throttle), a
+        ld      hl, (cam_y)
+        ld      de, -HOVER_ALT_STEP
+        add     hl, de
+        ld      (cam_y), hl
 
 .check_space:
-        ; --- SPACE (row $7F, bit 0): level wings & pitch (keeps 360-deg heading) ---
+        ; --- SPACE (row $7F, bit 0): instant hover stop & level wings ---
         ld      a, $7F
         in      a, (PORT_ULA)
         bit     0, a
         jr      nz, .check_new_seed
         xor     a
         ld      (cam_roll), a
-        ld      (cam_pitch), a
+        ld      (cam_throttle), a
+        ld      (cam_speed), a
 
 .check_new_seed:
         ; --- N (row $7F, bit 3): edge-triggered new random world_seed ---
@@ -155,7 +186,6 @@ input_update:
         jr      nz, .check_border_toggle
         ld      a, 1
         ld      (key_n_prev), a
-        ; Mix world_seed with frame counter + cam_z for a fresh world
         ld      hl, (world_seed)
         ld      a, (vblank_flag)
         xor     l
@@ -171,7 +201,7 @@ input_update:
 .save_seed:
         ld      (world_seed), hl
         call    proc_bake_world         ; Re-bake 256x256 seeded world into pages 32..47!
-        ld      hl, 15984               ; Refill 2-byte power/fuel (999 displayed) on new world
+        ld      hl, 15984
         ld      (ship_fuel), hl
         jr      .check_border_toggle
 .n_released:
@@ -201,7 +231,7 @@ input_update:
         ld      (key_b_prev), a
 
 .apply_motion:
-        ; 0. Update 2-byte power/fuel & ease cam_speed smoothly toward cam_throttle
+        ; 0. Update 2-byte power/fuel (burn |cam_throttle| >> 3)
         ld      hl, (ship_fuel)
         ld      a, h
         or      l
@@ -213,8 +243,12 @@ input_update:
         ld      a, (cam_throttle)
         or      a
         jr      z, .update_speed
+        bit     7, a
+        jr      z, .thr_pos_fuel
+        neg                             ; |throttle| for reverse
+.thr_pos_fuel:
         add     a, 7
-        srl     a : srl a : srl a       ; 1..6 fuel units/frame
+        srl     a : srl a : srl a       ; 1..5 fuel units/frame
         ld      e, a
         ld      d, 0
         or      a
@@ -225,23 +259,24 @@ input_update:
         ld      (ship_fuel), hl
 
 .update_speed:
-        ; Smooth inertia: adjust cam_speed toward cam_throttle every 2nd loop tick
-        ; (Uses dedicated speed_tick instead of vblank_flag so 2-frame parity never stalls!)
+        ; Smooth signed inertia: ease signed cam_speed toward signed cam_throttle
         ld      hl, speed_tick
         inc     (hl)
         bit     0, (hl)
         jr      nz, .speed_ready
         ld      a, (cam_throttle)
         ld      hl, cam_speed
-        cp      (hl)
+        sub     (hl)                    ; Signed diff = throttle - speed (-44..+44)
         jr      z, .speed_ready
-        jr      c, .decel
+        bit     7, a
+        jr      nz, .decel
         inc     (hl)
         jr      .speed_ready
 .decel:
         dec     (hl)
+
 .speed_ready:
-        ; Save previous 3D position for solid cliff / pillar / cave-arch collision response
+        ; Save previous 3D position for solid terrain / seabed collision response
         ld      hl, (cam_x)
         ld      (prev_cam_x), hl
         ld      hl, (cam_y)
@@ -249,77 +284,66 @@ input_update:
         ld      hl, (cam_z)
         ld      (prev_cam_z), hl
 
-        ; 1. Move along true 360-degree heading (cam_yaw):
-        ;    cam_z += (cam_speed * cos(cam_yaw)) >> 8
-        ;    cam_x += (cam_speed * sin(cam_yaw)) >> 8
+        ; 1. Move along heading (supports signed forward +40 and reverse -4!)
+        ld      a, (cam_speed)
+        or      a
+        jr      z, .apply_bank_steer
+
         ld      a, (cam_yaw)
         call    load_angle_trig         ; BC = sin(yaw), DE = cos(yaw)
         push    bc                      ; Save sin(yaw)
 
-        ; Compute dz_step = (cam_speed * cos(yaw)) >> 8
+        ; Compute dz_step = (signed_cam_speed * cos(yaw)) >> 8
         ld      c, e
         ld      b, d                    ; BC = cos(yaw)
         ld      a, (cam_speed)
         ld      l, a
-        ld      h, 0
-        call    mul_s16_trig            ; HL = dz_step (negative when facing -Z!)
+        rla
+        sbc     a, a
+        ld      h, a                    ; HL = sign-extended cam_speed (-4..+40)
+        call    mul_s16_trig
         ex      de, hl
         ld      hl, (cam_z)
         add     hl, de
         ld      (cam_z), hl
 
-        ; Compute dx_step = (cam_speed * sin(yaw)) >> 8
+        ; Compute dx_step = (signed_cam_speed * sin(yaw)) >> 8
         pop     bc                      ; Restore BC = sin(yaw)
         ld      a, (cam_speed)
         ld      l, a
-        ld      h, 0
-        call    mul_s16_trig            ; HL = dx_step
+        rla
+        sbc     a, a
+        ld      h, a                    ; HL = sign-extended cam_speed
+        call    mul_s16_trig
         ex      de, hl
         ld      hl, (cam_x)
         add     hl, de
         ld      (cam_x), hl
 
-        ; 2. Subtle banking yaw: rolling right gently turns heading right,
-        ;    rolling left gently turns heading left (classic banking flight feel)
+.apply_bank_steer:
+        ; 2. Bank-to-steer: banking +/-45 deg smoothly turns heading 360 deg!
+        ;    sin(+-32) = +-181 -> >> 6 = +-2..3 yaw/frame (~4 deg/frame)
         ld      a, (cam_roll)
+        or      a
+        jr      z, .check_ground_clearance
         ld      l, a
         ld      h, high SIN_LO
         ld      e, (hl)
         inc     h
-        ld      d, (hl)                 ; -256..+256
-        ; Shift right 7 -> -2..+2 yaw/frame
+        ld      d, (hl)                 ; -181..+181
         sra     d : rr e
         sra     d : rr e
         sra     d : rr e
         sra     d : rr e
         sra     d : rr e
-        sra     d : rr e
-        sra     d : rr e
+        sra     d : rr e                ; >> 6 -> -3..+3 yaw/frame
         ld      a, (cam_yaw)
         add     a, e
         ld      (cam_yaw), a
 
-        ; 3. Vertical climb/dive along Y: driven by pitch * speed
-        ld      a, (cam_pitch)
-        or      a
-        jr      z, .check_ground_clearance
-        call    load_angle_trig         ; BC = sin(pitch)
-        ld      a, (cam_speed)
-        ld      l, a
-        ld      h, 0
-        call    mul_s16_trig
-        sra     h : rr l
-        ex      de, hl
-        ld      hl, (cam_y)
-        add     hl, de
-        ld      (cam_y), hl
-
 .check_ground_clearance:
         ; ====================================================================
-        ; Exact Point-Blank (Distance 0) 3D Collision at (cam_x, cam_y, cam_z):
-        ;   Uses rounded cell coords ((cam_x + 16) >> 5, (cam_z + 16) >> 5) so
-        ;   collision aligns strictly with the center of the rendered sphere
-        ;   you are physically touching (never snapping onto side pillars!).
+        ; Exact Point-Blank (Distance 0) 3D Collision at (cam_x, cam_y, cam_z)
         ; ====================================================================
         ld      a, 1
         ld      (lod_ring), a
@@ -358,18 +382,19 @@ input_update:
         call    cmp_s16_lt
         jr      nc, .col_after_ground
 
-        ; Point-blank impact! Stop all movement and bounce back 1 m
+        ; Point-blank impact! Restore pos, stop movement, and bounce if moving horizontally
         ld      hl, (prev_cam_x)
         ld      (cam_x), hl
         ld      hl, (prev_cam_z)
         ld      (cam_z), hl
-        ld      hl, (prev_cam_y)
+        ; Clamp cam_y >= col_solid_top so vertical descent (F) rests cleanly on ground/seabed
+        ld      hl, (col_solid_top)
         ld      (cam_y), hl
         call    collision_stop_and_bounce
 
 .col_after_ground:
 .check_max_alt:
-        ; Cap max altitude at +950 ($03B6) so ship can soar over the tallest ~+830 alpine peaks
+        ; Cap max altitude at +950 ($03B6)
         ld      hl, (cam_y)
         ld      a, h
         bit     7, a
@@ -395,81 +420,52 @@ input_update:
 ; ----------------------------------------------------------------------------
 ; eval_solid_at_bc
 ; Input:  B = hx, C = hz
-; Output: HL = solid_top (H_base + 74 + pillar/overhang/peak height)
+; Output: HL = solid_top (H_base + 56 + pillar/peak height)
 ;         DE = H_base
-;         A  = proc_feat (0..3)
+;         A  = proc_feat
 ; ----------------------------------------------------------------------------
 eval_solid_at_bc:
-        call    proc_sample_cell        ; HL = H_base, A = tiers (0..6), (proc_feat)
+        call    proc_sample_cell        ; Fast 256x256 RAM lookup!
         ld      (col_tiers), a
-        push    hl                      ; Save H_base for DE return
+        push    hl
 
-        ld      de, 56                  ; Exact visible top surface of ground sphere (center+32 + R=24..32)
+        ld      de, 56
         add     hl, de
 
         ld      a, (proc_feat)
-        cp      2                       ; Protruding rock pillar (+92 -> matches H_base+124+17)
-        jr      nz, .es_not_pillar
+        cp      2                       ; Protruding rock pillar (+92)
+        jr      nz, .es_peaks
         ld      de, 92
         add     hl, de
         jr      .es_done
-.es_not_pillar:
-        cp      1                       ; Canyon wall overhang (+76)
-        jr      nz, .es_peaks
-        ld      de, 76
-        add     hl, de
 .es_peaks:
         ld      a, (col_tiers)
         or      a
         jr      z, .es_done
         ld      d, a
-        ld      e, 28                   ; Matches tightened 4-tier alpine peak height (+28..+112)
+        ld      e, 28                   ; Matches tightened 4-tier peak height
         mul     d, e
         add     hl, de
 .es_done:
-        pop     de                      ; DE = H_base
-        ld      a, (proc_feat)          ; A = proc_feat
+        pop     de
+        ld      a, (proc_feat)
         ret
 
 ; ----------------------------------------------------------------------------
 ; collision_stop_and_bounce
-; Stops ALL movement (speed = 0, throttle = 0), bounces ship backward 1 m
-; (16 world units opposite cam_yaw heading), flashes border red, and drains -1 PWR.
+; Stops all horizontal movement, flashes border red, drains -1 fuel,
+; and bounces back 1 m (16 units) when moving forward/backward.
 ; ----------------------------------------------------------------------------
 collision_stop_and_bounce:
+        ld      a, (cam_speed)
+        ld      b, a                    ; Save speed sign before zeroing
         xor     a
         ld      (cam_speed), a
         ld      (cam_throttle), a
         ld      a, 6
         ld      (hit_flash), a
 
-        ; Bounce back 1 m (16 world units opposite current 360-deg heading)
-        ld      a, (cam_yaw)
-        call    load_angle_trig         ; BC = sin(yaw), DE = cos(yaw)
-        push    bc
-
-        ; cam_z -= (16 * cos(yaw)) >> 8
-        ld      c, e
-        ld      b, d
-        ld      hl, 16
-        call    mul_s16_trig            ; HL = +16 * cos(yaw)
-        ex      de, hl
-        ld      hl, (cam_z)
-        or      a
-        sbc     hl, de
-        ld      (cam_z), hl
-
-        ; cam_x -= (16 * sin(yaw)) >> 8
-        pop     bc
-        ld      hl, 16
-        call    mul_s16_trig            ; HL = +16 * sin(yaw)
-        ex      de, hl
-        ld      hl, (cam_x)
-        or      a
-        sbc     hl, de
-        ld      (cam_x), hl
-
-        ; Drain small impact damage (-16 fuel = -1 displayed PW)
+        ; Drain small impact damage (-16 fuel)
         ld      hl, (ship_fuel)
         ld      de, 16
         or      a
@@ -478,12 +474,48 @@ collision_stop_and_bounce:
         ld      hl, 0
 .save_dmg:
         ld      (ship_fuel), hl
+
+        ; Only bounce horizontally if we were moving horizontally
+        ld      a, b
+        or      a
+        ret     z
+
+        ; Bounce 16 units opposite travel direction (+16 if reversing, -16 if forward)
+        bit     7, b
+        ld      hl, 16
+        jr      z, .bounce_mag_ok
+        ld      hl, -16
+.bounce_mag_ok:
+        push    hl
+        ld      a, (cam_yaw)
+        call    load_angle_trig         ; BC = sin(yaw), DE = cos(yaw)
+        pop     hl
+        push    hl
+        push    bc
+
+        ; cam_z -= (bounce * cos(yaw)) >> 8
+        ld      c, e
+        ld      b, d
+        call    mul_s16_trig
+        ex      de, hl
+        ld      hl, (cam_z)
+        or      a
+        sbc     hl, de
+        ld      (cam_z), hl
+
+        ; cam_x -= (bounce * sin(yaw)) >> 8
+        pop     bc
+        pop     hl
+        call    mul_s16_trig
+        ex      de, hl
+        ld      hl, (cam_x)
+        or      a
+        sbc     hl, de
+        ld      (cam_x), hl
         ret
 
 ; ----------------------------------------------------------------------------
-; cmp_s16_lt
-; Signed 16-bit comparison: sets Carry = 1 if HL < DE, Carry = 0 if HL >= DE.
-; Clobbers: AF (preserves HL, DE)
+; cmp_s16_lt - Signed 16-bit comparison: Carry = 1 if HL < DE, else 0
 ; ----------------------------------------------------------------------------
 cmp_s16_lt:
         push    hl
@@ -492,12 +524,12 @@ cmp_s16_lt:
         pop     hl
         jp      pe, .ovf
         jp      m, .is_lt
-        or      a                       ; Clear carry (HL >= DE)
+        or      a
         ret
 .ovf:
         jp      p, .is_lt
         or      a
         ret
 .is_lt:
-        scf                             ; Set carry (HL < DE)
+        scf
         ret

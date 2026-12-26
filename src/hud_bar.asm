@@ -35,7 +35,7 @@ hud_bar_init:
 
 hud_template:
         db " X:+0000 Y:+000 Z:+0000  FPS:00 "
-        db "  YAW:+000  PIT:+000  ROL:+000  ", 0
+        db "  YAW:+000  SPD:+00   ROL:+000  ", 0
 
 ; ----------------------------------------------------------------------------
 ; hud_bar_update
@@ -83,22 +83,43 @@ hud_bar_update:
         ld      e, 29
         call    hud_draw_u8_2d
 
-        ; === ROW 23:   YAW:+000  PIT:+000  ROL:+000   ===
+        ; === ROW 23:   YAW:+000  SPD:+00   ROL:+000   ===
         ; YAW -180..+180 (cols 6..9 -> E = 38..41)
         ld      a, (cam_yaw)
         ld      e, 32 + 6
         call    hud_draw_angle_s180
 
-        ; PIT -180..+180 (cols 16..19 -> E = 48..51)
-        ld      a, (cam_pitch)
+        ; Signed Speed -04..+40 (cols 16..18 -> E = 48..50)
+        ld      a, (cam_speed)
         ld      e, 32 + 16
-        call    hud_draw_angle_s180
+        call    hud_draw_s8_2d
 
-        ; ROL -180..+180 (cols 26..29 -> E = 58..61)
+        ; ROL -45..+45 (cols 26..29 -> E = 58..61)
         ld      a, (cam_roll)
         ld      e, 32 + 26
         call    hud_draw_angle_s180
         ret
+
+; ----------------------------------------------------------------------------
+; hud_draw_s8_2d: Draw signed 8-bit A (-99..+99) as sign + 2 digits at E
+; ----------------------------------------------------------------------------
+hud_draw_s8_2d:
+        bit     7, a
+        jr      nz, .s8_neg
+        ld      c, '+'
+        jr      .s8_emit
+.s8_neg:
+        ld      c, '-'
+        neg
+.s8_emit:
+        push    af
+        push    de
+        ld      a, c
+        call    hud_draw_char
+        pop     de
+        inc     e
+        pop     af
+        jp      hud_draw_u8_2d
 
 ; ----------------------------------------------------------------------------
 ; hud_draw_angle_s180
