@@ -82,15 +82,15 @@ Z_NEAR              EQU 48      ; Minimum visible forward depth (seals bottom sc
 Z_FAR               EQU 2040    ; Full horizon draw distance (outer LOD ring)
 Z_SHIFT             EQU 3       ; dz >> 3 -> 0..255 index into INV_Z_LUT / FOG_LUT
 
-RING0_SIZE          EQU 5       ; Pass 1: 5x5 super-close high-LOD (S=32,  D=64,  step=1)
-RING0_HALF          EQU 2
+RING0_SIZE          EQU 7       ; Pass 1: 7x7 high-res close+mid (S=32, D=64, step=1, craggy!)
+RING0_HALF          EQU 3
 RING0_STEP          EQU 1
 
-RING1_SIZE          EQU 7       ; Pass 2: 7x7 mid-detail ring     (S=64,  D=128, step=2)
+RING1_SIZE          EQU 7       ; Pass 2: 7x7 outer-mid detail   (S=64, D=128, step=2, craggy!)
 RING1_HALF          EQU 3
 RING1_STEP          EQU 2
 
-RING2_SIZE          EQU 9       ; Pass 3: 9x9 far horizon ring    (S=128, D=256, step=4)
+RING2_SIZE          EQU 9       ; Pass 3: 9x9 far horizon ring   (S=128, D=256, step=4)
 RING2_HALF          EQU 4
 RING2_STEP          EQU 4
 

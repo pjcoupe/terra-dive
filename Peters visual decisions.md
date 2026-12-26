@@ -21,8 +21,8 @@ Living record of visual design choices, experiments, and locked-in visual rules 
    - **Light Green → Medium Green → Dark Green** across elevation bands (`10..144`).
    - **Warm Mountain Brown → Dark Mountain Brown → Light Rocky Brown** for steep cliffs, high ridges, and tapering stacked pyramid peaks.
    - All materials fade across 4 smooth depth-fog steps into the light-blue sky at the horizon.
-3. **3-Ring Nested LOD (`S = 32` / `64` / `128`)** ([engine.asm](src/engine.asm)):
-   - **Ring 0 (`5×5`, `S = 32`, `D = 64`)**: super-close foreground sealing the bottom edge of the screen with crisp `2×`/`4×` circles (eliminating the `128`-px `8×` sprite cap gap).
-   - **Ring 1 (`7×7`, `S = 64`, `D = 128`)**: mid-field rolling hills, beaches, and 1–4 tier stacked pyramid peaks.
+3. **3-Ring Nested LOD (`S = 32` / `64` / `128`) with High-Res Craggy Mid-Field** ([engine.asm](src/engine.asm)):
+   - **Ring 0 (`7×7`, `S = 32`, `D = 64`, craggy)**: expanded high-res close + mid-field using crisp smaller circles with craggy Perlin/noise micro-detail (2× the area of the earlier `5×5` ring).
+   - **Ring 1 (`7×7`, `S = 64`, `D = 128`, craggy)**: outer-mid rolling hills, beaches, and stacked pyramid peaks, also using the craggy micro-detail octave.
    - **Ring 2 (`9×9`, `S = 128`, `D = 256`)**: far horizon out to `Z_FAR = 2,040`.
    - All 3 rings align their top surfaces flush at `H + 64`.

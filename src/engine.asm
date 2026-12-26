@@ -32,15 +32,15 @@ engine_render_frame:
         ldir
 
         ; ====================================================================
-        ; PASS 1: Ring 0 — Super-Close High-LOD (5x5, S = 32, D = 64, step = 1)
+        ; PASS 1: Ring 0 — High-Res Close+Mid Field (7x7, S = 32, D = 64, craggy!)
         ; ====================================================================
-        ld      hl, 112
+        ld      hl, 152
         ld      a, (cam_pitch)
         bit     7, a
         jr      z, .r0_ahead_ok
         cp      -10 & $FF
         jr      nc, .r0_ahead_ok
-        ld      hl, 72
+        ld      hl, 96
 .r0_ahead_ok:
         ld      (tmp_ahead), hl
 
@@ -88,19 +88,19 @@ engine_render_frame:
         call    render_lod_grid
 
         ; ====================================================================
-        ; PASS 2: Ring 1 — Mid Detail (7x7, S = 64, D = 128, step = 2)
+        ; PASS 2: Ring 1 — Outer-Mid Detail (7x7, S = 64, D = 128, craggy!)
         ; ====================================================================
         ld      a, (vis_count)
         cp      MAX_SPHERES
         jp      nc, .all_passes_done
 
-        ld      hl, 224
+        ld      hl, 256
         ld      a, (cam_pitch)
         bit     7, a
         jr      z, .r1_ahead_ok
         cp      -10 & $FF
         jr      nc, .r1_ahead_ok
-        ld      hl, 144
+        ld      hl, 160
 .r1_ahead_ok:
         ld      (tmp_ahead), hl
 
@@ -127,14 +127,14 @@ engine_render_frame:
         ld      (r1_hz_min), hl
         pop     hl
 
-        ; Set hole skip = inner 3x3 core of Ring 0: [r0_min+1 .. r0_min+3] (span = 3)
+        ; Set hole skip = inner 5x5 core of 7x7 Ring 0: [r0_min+1 .. r0_min+5] (span = 5)
         ld      de, (r0_hx_min)
         inc     de
         ld      (hole_x_min), de
         ld      de, (r0_hz_min)
         inc     de
         ld      (hole_z_min), de
-        ld      a, 3
+        ld      a, 5
         ld      (hole_span), a
 
         ld      a, 1
@@ -523,13 +523,13 @@ render_lod_grid:
         bit     7, h
         jr      z, .pick_land_mat
 
-        ; Submerged cell seen from above water -> Deep Ocean Blue at Y = 0
+        ; Submerged cell seen from above water -> Deep Ocean / Meandering River Blue at Y = 0
         ld      hl, 0
         ld      (cell_base_y), hl
         xor     a
         ld      (cell_tiers), a
         ld      (cur_mat_row), a
-        ld      a, 10                   ; Col 9, Rows 0..3 = Deep Ocean Blue
+        ld      a, 10                   ; Col 9, Rows 0..3 = Deep Ocean / River Blue
         ld      (cur_pat_add), a
         jp      .emit_base_now
 
@@ -619,7 +619,7 @@ render_lod_grid:
         or      a
         jr      z, .r2_no_peak
         ld      d, a
-        ld      e, 28
+        ld      e, 48                   ; Bold distant alpine peak lift (+48..+288!)
         mul     d, e
         add     hl, de
         ld      a, (is_underwater)
@@ -665,9 +665,106 @@ render_lod_grid:
         call    emit_cell_sphere
 
 .emit_peak_tiers:
+        ; 0. Check for FLY-THROUGH NATURAL ROCK ARCH / CAVE CEILING (proc_feat == 3)!
+        ;    Places a solid rock ceiling arch +185 units above the canyon floor / river
+        ;    (leaving a wide flyable tunnel underneath — works both above & underwater!)
+        ld      a, (proc_feat)
+        cp      3
+        jr      nz, .check_pillar_feat
+        ld      a, (vis_count)
+        cp      MAX_SPHERES
+        ret     nc
+        ld      hl, (cell_base_y)
+        ld      de, 185                 ; Fly-through tunnel/arch clearance!
+        add     hl, de
+        ld      (cell_base_y), hl
+        ld      a, 116                  ; Wide overlapping arch ceiling sphere
+        ld      (cur_diam), a
+        ld      a, (is_underwater)
+        or      a
+        jr      nz, .arch_mat_done
+        ld      a, 10
+        ld      (cur_pat_add), a
+        ld      a, $80                  ; Dark Mountain Brown rock arch ceiling
+        ld      (cur_mat_row), a
+.arch_mat_done:
+        call    emit_cell_sphere
+        jp      .next_col
+
+.check_pillar_feat:
+        ; 1. Check for occasional PROTRUDING ROCK PILLAR (proc_feat == 2) in valleys/rivers!
+        cp      2
+        jr      nz, .check_overhang
+        ; Stack 5 narrow dark-brown rock pillar circles rising straight up (+160 units!)
+        ld      b, 5
+        ld      iy, pillar_tier_table
+.pillar_loop:
+        ld      a, (vis_count)
+        cp      MAX_SPHERES
+        ret     nc
+        push    bc
+        ld      a, (iy+0)
+        ld      hl, (cell_base_y)
+        add     hl, a
+        ld      (cell_base_y), hl
+        ld      a, (iy+1)
+        ld      (cur_diam), a
+        ld      a, (is_underwater)
+        or      a
+        jr      nz, .pil_mat_done
+        ld      a, 10
+        ld      (cur_pat_add), a
+        ld      a, $80                  ; Dark Mountain Brown rock pillar
+        ld      (cur_mat_row), a
+.pil_mat_done:
+        push    iy
+        call    emit_cell_sphere
+        pop     iy
+        inc     iy
+        inc     iy
+        pop     bc
+        djnz    .pillar_loop
+        jp      .next_col
+
+.check_overhang:
+        ; 2. Check for occasional CANYON WALL OVERHANG (proc_feat == 1)!
+        cp      1
+        jr      nz, .do_mountain_peaks
+        ld      a, (vis_count)
+        cp      MAX_SPHERES
+        ret     nc
+        ; Emit a connected rocky lip jutting out laterally (+32 in X, +44 up, D = 76)
+        ld      hl, (cell_tx)
+        push    hl
+        ld      de, 32
+        add     hl, de
+        ld      (cell_tx), hl
+        ld      hl, (cell_base_y)
+        push    hl
+        ld      de, 44
+        add     hl, de
+        ld      (cell_base_y), hl
+        ld      a, 76
+        ld      (cur_diam), a
+        ld      a, (is_underwater)
+        or      a
+        jr      nz, .ovh_mat_done
+        ld      a, 10
+        ld      (cur_pat_add), a
+        ld      a, $80                  ; Dark Mountain Brown overhang lip
+        ld      (cur_mat_row), a
+.ovh_mat_done:
+        call    emit_cell_sphere
+        pop     hl
+        ld      (cell_base_y), hl
+        pop     hl
+        ld      (cell_tx), hl
+
+.do_mountain_peaks:
+        ; 3. Stacked Towering Pyramid Peak Tiers (1..5 -> up to +190 above highland ridge!)
         ld      a, (cell_tiers)
         or      a
-        jr      z, .next_col
+        jp      z, .next_col
 
         ld      b, a
         ld      c, 1
@@ -691,7 +788,7 @@ render_lod_grid:
         jr      nz, .tier_mat_done
 
         ld      a, c
-        cp      4
+        cp      5
         jr      nc, .tier_tip
         cp      2
         jr      nc, .tier_dark_brown
@@ -742,12 +839,23 @@ render_lod_grid:
         jp      nz, .row_loop
         ret
 
-; Stacked pyramid peak tier table: (dy_step_up, sphere_diameter)
+; Towering 6-tier stacked alpine pyramid peak table: (dy_step_up, sphere_diameter)
+; Total rise = +254 above highland massif -> summits soar to ~+800!
 peak_tier_table:
-        db 50, 92
-        db 38, 64
-        db 26, 42
-        db 18, 24
+        db 62, 112
+        db 54, 96
+        db 46, 78
+        db 38, 60
+        db 30, 42
+        db 24, 26
+
+; Freestanding protruding rock pillar / sea-stack table: (dy_step_up, diameter)
+pillar_tier_table:
+        db 40, 62
+        db 36, 54
+        db 32, 46
+        db 28, 38
+        db 24, 28
 
 ; ----------------------------------------------------------------------------
 ; emit_cell_sphere

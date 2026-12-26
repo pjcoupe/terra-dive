@@ -105,10 +105,24 @@ main_loop:
         ; Stream banked canyon slices, transform, depth-sort, and stage next frame
         call    engine_render_frame
 
+        ; Handle brief red border flash on terrain / cliff / pillar / cave impact
+        ld      a, (hit_flash)
+        or      a
+        jr      z, .no_hit_flash
+        dec     a
+        ld      (hit_flash), a
+        ld      a, 2                    ; Red impact flash!
+        out     (PORT_ULA), a
+        jr      main_loop
+.no_hit_flash:
         ld      a, (debug_border)
         or      a
-        jr      z, main_loop
-        xor     a                       ; Black (0): back to Copper sky (shows headroom!)
+        jr      z, .clear_hit_border
+        xor     a                       ; Black (0): back to sky (shows CPU headroom)
+        out     (PORT_ULA), a
+        jr      main_loop
+.clear_hit_border:
+        xor     a
         out     (PORT_ULA), a
         jr      main_loop
 
@@ -162,7 +176,7 @@ wait_vblank:
 init_state:
         ld      hl, 0
         ld      (cam_x), hl
-        ld      hl, 120                 ; Cruising altitude right among valleys & mountain peaks
+        ld      hl, 260                 ; Clean open-air starting altitude above canyon rims
         ld      (cam_y), hl
         ld      hl, 0
         ld      (cam_z), hl
@@ -177,10 +191,21 @@ init_state:
         ld      (kemp_state), a
         ld      hl, $5A3C               ; Default deterministic world seed (press N for new)
         ld      (world_seed), hl
+
+        ; Spawn safely in open air (+120 above terrain at spawn (0, 0..2))
+        ld      a, 1
+        ld      (lod_ring), a
+        ld      b, 0
+        ld      c, 2
+        call    eval_solid_at_bc        ; HL = solid_top right ahead of spawn
+        ld      de, 120
+        add     hl, de
+        ld      (cam_y), hl
         ld      hl, 15984               ; 2-byte power/fuel (displays 999)
         ld      (ship_fuel), hl
         xor     a
         ld      (is_underwater), a
+        ld      (hit_flash), a
         ld      a, 14                   ; Cruising forward speed & throttle
         ld      (cam_speed), a
         ld      (cam_throttle), a
@@ -236,6 +261,22 @@ cur_mat_row:        db 0
 ship_fuel:          dw 15984
 cam_throttle:       db 14
 speed_tick:         db 0
+hit_flash:          db 0
+prev_cam_x:         dw 0
+prev_cam_y:         dw 0
+prev_cam_z:         dw 0
+col_base_y:         dw 0
+col_solid_top:      dw 0
+col_arch_bot:       dw 0
+col_arch_top:       dw 0
+col_tiers:          db 0
+col_nose_hx:        db 0
+col_nose_hz:        db 0
+col_feat_best:      db 0
+col_probe_hx:       db 0
+col_probe_hz:       db 0
+col_x_cnt:          db 0
+col_z_cnt:          db 0
 
 world_seed:         dw $5A3C
 proc_h1:            dw 0
@@ -244,6 +285,10 @@ proc_t1:            dw 0
 proc_peak_val:      db 0
 proc_biome:         db 0
 proc_shore_var:     db 0
+proc_river_abs:     db 0
+proc_feat:          db 0
+proc_massif_lo:     db 0
+proc_massif_hi:     db 0
 
 grid_gx_start:      dw 0
 grid_gx:            dw 0

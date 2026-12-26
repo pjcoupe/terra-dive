@@ -79,9 +79,9 @@ sprites_init:
         nextreg NR_SPRITE_TRANSP, $00
 
         ;    Enable sprites (bit 0=1), visible over border (bit 1=1),
-        ;    layer priority U S L (bits 4-2 = 010 -> ULA Row 0 bar over Sprites!),
+        ;    layer priority U S L (bits 4-2 = 100 -> ULA Row 0 bar over Sprites!),
         ;    sprite 127 on top (bit 6 = 0)
-        nextreg NR_SPRITE_LAYERS, %00001011
+        nextreg NR_SPRITE_LAYERS, %00010011
 
         ; 4. Build fast derived lookup tables from RADIUS_TO_SPRITE[0..128]
         ;    RADIUS_TO_SPRITE entry: [pattern, x_scale, y_scale, center_offset_px]
@@ -304,14 +304,13 @@ sprites_build_hud:
         ld      (ix+24), a
         ld      (ix+23), $C0 | (PAT_HUD_SPEED >> 1)
 
-        ; --- Slot 125: Altitude pip (left rail X = 40, Y = 140 - (cam_y >> 2)) ---
+        ; --- Slot 125: Altitude pip (left rail X = 40, Y = 156 - (cam_y >> 3)) ---
         ld      (ix+25), 40
         ld      hl, (cam_y)
-        sra     h
-        rr      l
-        sra     h
-        rr      l
-        ld      a, 140
+        sra     h : rr l
+        sra     h : rr l
+        sra     h : rr l
+        ld      a, 156
         sub     l
         ld      (ix+26), a
         ld      (ix+27), $00
