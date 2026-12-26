@@ -27,11 +27,11 @@ sprites_init:
         dec     e
         jr      nz, .pat_block_a
 
-        ; 1b. Upload patterns 64..99 (4,608 B = 18 x 256 B) + palettes from Startup Page B (Page 17)
+        ; 1b. Upload patterns 64..101 (4,864 B = 19 x 256 B) + palettes from Startup Page B (Page 17)
         nextreg NR_MMU4, PAGE_STARTUP_B
 
         ld      hl, $8000
-        ld      e, 18                   ; 18 x 256 = 4,608 bytes (slots 64..99)
+        ld      e, 19                   ; 19 x 256 = 4,864 bytes (slots 64..101)
         ld      c, PORT_SPRITE_PAT
 .pat_block_b:
         ld      b, 0

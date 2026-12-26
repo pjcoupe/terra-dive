@@ -16,6 +16,8 @@
 
 MAX_FWD_SPEED       EQU 40
 MAX_REV_SPEED       EQU -4 & $FF        ; Signed -4 (1/10 of max forward speed 40)
+MAX_UW_FWD_SPEED    EQU 5               ; Max underwater forward speed (+5)
+MAX_UW_REV_SPEED    EQU -1 & $FF        ; Max underwater reverse speed (-1)
 MAX_BANK_ANGLE      EQU 32              ; 32 / 256 * 360 = exact 45.0 degrees!
 HOVER_ALT_STEP      EQU 6               ; Smooth vertical rise/dive speed
 
@@ -43,6 +45,54 @@ input_update:
         xor     a
         ld      (cam_pitch), a
 
+        ; --- Underwater Submarine Mode: ZERO banking, A/D directly rudder-yaw! ---
+        ld      a, (is_underwater)
+        or      a
+        jr      z, .air_bank_controls
+
+        xor     a
+        ld      (cam_roll), a           ; Prohibit all banking underwater!
+
+        ; Submarine rudder left: A (row $FD, bit 0) or Kempston Left (bit 1)
+        ; Rate-limited to max 30 deg/sec (~21/25 yaw units per 25 FPS frame = 29.5 deg/s)
+        ld      a, (key_row_asdfg)
+        bit     0, a
+        jr      z, .sub_yaw_l
+        ld      a, (kemp_state)
+        bit     1, a
+        jr      z, .sub_check_r
+.sub_yaw_l:
+        ld      a, (sub_yaw_acc)
+        add     a, 21
+        cp      25
+        jr      c, .sub_l_save
+        sub     25
+        ld      hl, cam_yaw
+        dec     (hl)
+.sub_l_save:
+        ld      (sub_yaw_acc), a
+        jp      .check_throttle_fwd
+.sub_check_r:
+        ; Submarine rudder right: D (row $FD, bit 2) or Kempston Right (bit 0)
+        ld      a, (key_row_asdfg)
+        bit     2, a
+        jr      z, .sub_yaw_r
+        ld      a, (kemp_state)
+        bit     0, a
+        jp      z, .check_throttle_fwd
+.sub_yaw_r:
+        ld      a, (sub_yaw_acc)
+        add     a, 21
+        cp      25
+        jr      c, .sub_r_save
+        sub     25
+        ld      hl, cam_yaw
+        inc     (hl)
+.sub_r_save:
+        ld      (sub_yaw_acc), a
+        jp      .check_throttle_fwd
+
+.air_bank_controls:
         ; --- Bank Left: A (row $FD, bit 0) or Kempston Left (bit 1) ---
         ;     Clamped to -32 (-45 deg)
         ld      c, 0                    ; C = 1 if banking input active
@@ -121,9 +171,14 @@ input_update:
         bit     3, a
         jr      z, .check_throttle_rev
 .do_thr_fwd:
+        ld      a, (is_underwater)
+        or      a
+        ld      b, MAX_FWD_SPEED
+        jr      z, .chk_max_fwd
+        ld      b, MAX_UW_FWD_SPEED
+.chk_max_fwd:
         ld      a, (cam_throttle)
-        ; Signed check: if A == MAX_FWD_SPEED (40) -> already max
-        cp      MAX_FWD_SPEED
+        cp      b
         jr      z, .check_throttle_rev
         inc     a
         ld      (cam_throttle), a
@@ -135,14 +190,54 @@ input_update:
         jr      z, .do_thr_rev
         ld      a, (kemp_state)
         bit     2, a
-        jr      z, .check_alt_up
+        jr      z, .clamp_uw_throttle
 .do_thr_rev:
+        ld      a, (is_underwater)
+        or      a
+        ld      b, MAX_REV_SPEED
+        jr      z, .chk_max_rev
+        ld      b, MAX_UW_REV_SPEED
+.chk_max_rev:
         ld      a, (cam_throttle)
-        ; Signed check: if A == MAX_REV_SPEED (-4 = $FC) -> already max reverse
-        cp      MAX_REV_SPEED
-        jr      z, .check_alt_up
+        cp      b
+        jr      z, .clamp_uw_throttle
         dec     a
         ld      (cam_throttle), a
+
+.clamp_uw_throttle:
+        ; Enforce underwater drag limits (-1..+5) whenever submerged!
+        ld      a, (is_underwater)
+        or      a
+        jr      z, .check_alt_up
+        ; Clamp cam_throttle to [-1..+5]
+        ld      a, (cam_throttle)
+        bit     7, a
+        jr      nz, .cl_uthr_neg
+        cp      MAX_UW_FWD_SPEED + 1
+        jr      c, .cl_uspd
+        ld      a, MAX_UW_FWD_SPEED
+        ld      (cam_throttle), a
+        jr      .cl_uspd
+.cl_uthr_neg:
+        cp      MAX_UW_REV_SPEED
+        jr      nc, .cl_uspd
+        ld      a, MAX_UW_REV_SPEED
+        ld      (cam_throttle), a
+.cl_uspd:
+        ; Clamp cam_speed to [-1..+5] (instant water drag on splashdown!)
+        ld      a, (cam_speed)
+        bit     7, a
+        jr      nz, .cl_uspd_neg
+        cp      MAX_UW_FWD_SPEED + 1
+        jr      c, .check_alt_up
+        ld      a, MAX_UW_FWD_SPEED
+        ld      (cam_speed), a
+        jr      .check_alt_up
+.cl_uspd_neg:
+        cp      MAX_UW_REV_SPEED
+        jr      nc, .check_alt_up
+        ld      a, MAX_UW_REV_SPEED
+        ld      (cam_speed), a
 
 .check_alt_up:
         ; --- Raise Altitude: R (row $FB, bit 3) ---
@@ -410,10 +505,12 @@ input_update:
         ld      (cam_y), hl
 
 .update_uw_flag:
-        ; Underwater whenever cam_y < 0 (bit 7 of high byte set)
-        ld      a, (cam_y + 1)
-        rlca
-        and     1
+        ; Underwater whenever cam_y < 64 (exact visible top surface of the blue ocean!)
+        ld      hl, (cam_y)
+        ld      de, 64
+        call    cmp_s16_lt              ; Carry = 1 if cam_y < 64
+        ld      a, 0
+        rla                             ; A = 1 if underwater, 0 if above water
         ld      (is_underwater), a
         ret
 

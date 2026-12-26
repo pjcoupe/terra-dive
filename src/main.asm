@@ -31,7 +31,7 @@ start_main:
         out     (c), a
         inc     b                       ; $253B
         in      a, (c)
-        or      $40                     ; Bit 6: disable RAM contention
+        or      $42                     ; Bit 6: disable contention, Bit 1: enable TurboSound AY!
         out     (c), a
 
         ; 3. Clear ULA screen ($4000-$5AFF) to 0 (paper 0, ink 0 -> Copper sky)
@@ -56,8 +56,9 @@ start_main:
         ; 7. Initialize Copper background gradient (Fallback Colour $4A)
         call    copper_init
 
-        ; 8. Initialize 32-column ULA Row 0 telemetry bar (SPD, THR, HDG, PWR, ALT)
+        ; 8. Initialize bottom 2-row ULA HUD & AY-3-8912 water FX
         call    hud_bar_init
+        call    fx_init
 
         ei
 
@@ -123,8 +124,9 @@ main_loop:
         ld      a, 2                    ; Red: transform + roll + depth sort
         out     (PORT_ULA), a
 .no_dbg_2:
-        ; Read controls & update camera physics
+        ; Read controls, update camera physics, and step water FX / AY audio
         call    input_update
+        call    fx_update
 
         ; Render 3-Ring Nested LOD hardware sprites (25-50 FPS FPGA!)
         call    engine_render_frame
@@ -245,6 +247,7 @@ init_state:
         INCLUDE "src/sprites.asm"
         INCLUDE "src/hud_bar.asm"
         INCLUDE "src/input.asm"
+        INCLUDE "src/fx.asm"
         INCLUDE "src/procedural.asm"
         INCLUDE "src/engine.asm"
 
@@ -340,7 +343,17 @@ vx_tmp_mat:         db 0
 ship_fuel:          dw 15984
 cam_throttle:       db 14
 speed_tick:         db 0
+sub_yaw_acc:        db 0
 hit_flash:          db 0
+fx_mode:            db 0
+fx_timer:           db 0
+sfx_mode:           db 0
+sfx_timer:          db 0
+prev_is_underwater: db 0
+uw_bubble_cd:       db 25
+fx_tmp_a3:          db 0
+fx_tmp_a4:          db 0
+fx_particles:       ds 24               ; 6 particles x 4 bytes [x, y, vx, vy]
 prev_cam_x:         dw 0
 prev_cam_y:         dw 0
 prev_cam_z:         dw 0
@@ -469,6 +482,7 @@ hud_hy:             dw 0
         INCBIN "build/water_a30.bin"    ; 2,048 B (slots 64..79: col 9/8, 30 deg)
         INCBIN "build/water_a60.bin"    ; 2,048 B (slots 80..95: col 9/8, 60 deg)
         INCBIN "build/hud_4bit.bin"     ;   512 B (slots 96..99: cockpit HUD)
+        INCBIN "build/fx_4bit.bin"      ;   256 B (slots 100..101: bubble & foam splash FX)
 ASSET_PALETTE:
         INCBIN "build/palette.bin"      ;   512 B (Sprite Palette 0: above water)
 ASSET_PALETTE_UW:

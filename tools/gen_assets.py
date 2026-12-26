@@ -191,6 +191,56 @@ def generate_hud_4bit() -> bytes:
     return out
 
 
+def generate_fx_4bit() -> bytes:
+    """
+    Generate 2 water-transition FX 4-bit patterns (16x16 each = 256 bytes):
+      Pattern 100 (PAT_FX_BUBBLE): Cluster of 3 small delicate rising bubbles
+      Pattern 101 (PAT_FX_FOAM)  : Fine spray of ~18 tiny 1-2px pure white splash droplets
+    Uses index 15 (pure white) and 14 (bright highlight).
+    """
+    patterns = []
+
+    # Pattern 100: 3 small delicate bubbles (diameters 5px, 4px, 3px) inside 16x16
+    g = [[0] * 16 for _ in range(16)]
+    small_bubbles = [
+        (4.5, 5.5, 2.3),   # 5px bubble
+        (11.5, 3.5, 1.7),  # 4px bubble
+        (10.0, 12.0, 1.3), # 3px tiny bubble
+    ]
+    for (bcx, bcy, br) in small_bubbles:
+        for y in range(16):
+            for x in range(16):
+                d = math.hypot(x - bcx, y - bcy)
+                if br - 1.0 <= d <= br:
+                    g[y][x] = 14
+        # Tiny pure-white top-left specular glint
+        gx = max(0, min(15, int(round(bcx - br * 0.45))))
+        gy = max(0, min(15, int(round(bcy - br * 0.45))))
+        g[gy][gx] = 15
+    patterns.append(pack_4bit_pattern(g))
+
+    # Pattern 101: Fine pure-white splash spray (~20 tiny 1x1 & 2x2 droplets!)
+    g = [[0] * 16 for _ in range(16)]
+    # 2x2 white droplets
+    for (x, y) in [(7, 7), (3, 10), (12, 9), (6, 3), (10, 13)]:
+        g[y][x] = 15
+        g[y][x + 1] = 15
+        g[y + 1][x] = 15
+        g[y + 1][x + 1] = 14
+    # Fine 1x1 pure-white spray mist particles
+    for (x, y) in [
+        (1, 5), (4, 1), (9, 2), (14, 4), (11, 6),
+        (2, 13), (5, 12), (8, 11), (13, 12), (15, 8),
+        (0, 9), (5, 6), (9, 5), (12, 2), (7, 15),
+    ]:
+        g[y][x] = 15
+    patterns.append(pack_4bit_pattern(g))
+
+    out = b"".join(patterns)
+    assert len(out) == 256
+    return out
+
+
 def generate_palette() -> bytes:
     """
     Generate a 16-row sprite palette (256 entries of RGB333 = 512 bytes):
@@ -216,8 +266,8 @@ def generate_palette() -> bytes:
         (0.80, 0.62, 0.38),  # 11: contrasting tan-sandstone fleck
         (0.72, 0.68, 0.56),  # 12: contrasting grey-quartz fleck / HUD accent
         (0.88, 0.78, 0.46),  # 13: HUD warm gold
-        (0.95, 0.88, 0.58),  # 14: HUD bright amber
-        (1.00, 0.96, 0.78),  # 15: HUD crisp cream-white
+        (0.95, 0.96, 1.00),  # 14: crisp icy-white spray / HUD highlight
+        (1.00, 1.00, 1.00),  # 15: pure white sea-foam & bubble glint
     ]
 
     # 8 Cohesive Natural Materials x 4 Depth-Fog Steps (fading into light blue sky (3,5,7)):
@@ -682,6 +732,7 @@ def main() -> None:
         "water_a30.bin": generate_spheres_4bit(9, 8, 30.0),
         "water_a60.bin": generate_spheres_4bit(9, 8, 60.0),
         "hud_4bit.bin": generate_hud_4bit(),
+        "fx_4bit.bin": generate_fx_4bit(),
         "roll_rot_lut.bin": generate_roll_rot_lut(),
         "palette.bin": generate_palette(),
         "palette_uw.bin": generate_palette_underwater(),

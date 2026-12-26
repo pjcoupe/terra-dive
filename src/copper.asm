@@ -47,28 +47,24 @@ copper_update_horizon:
         ret                             ; Copper stays stopped -> pure solid light blue!
 
 .build_underwater:
-        ; --- Underwater: clean 2-tone Snell's Window (aquamarine top / deep teal below) ---
-        ld      a, (cam_pitch)
-        add     a, a
-        add     a, 72
-        cp      190
-        jr      c, .uw_line_ok
-        ld      a, 190
-.uw_line_ok:
-        ld      e, a
-
-        ; Line 0: luminous aquamarine overhead (Snell's window)
+        ; --- Underwater: 3-band backdrop (Ocean Blue -> Deep Abyssal Blue -> Murky Seabed Brown) ---
+        ; Line 0: unmistakable deep ocean blue overhead (clearly underwater!)
         nextreg NR_COPPER_DATA8, $80
         nextreg NR_COPPER_DATA8, $00
         nextreg NR_COPPER_DATA8, NR_FALLBACK_COL
-        nextreg NR_COPPER_DATA8, (1 << 5) | (5 << 2) | 3
+        nextreg NR_COPPER_DATA8, (0 << 5) | (2 << 2) | 3
 
-        ; Below critical angle: deep dark ocean teal (total internal reflection)
+        ; Line 72: deeper abyssal ocean blue mid-water
         nextreg NR_COPPER_DATA8, $80
-        ld      a, e
-        nextreg NR_COPPER_DATA8, a
+        nextreg NR_COPPER_DATA8, 72
         nextreg NR_COPPER_DATA8, NR_FALLBACK_COL
-        nextreg NR_COPPER_DATA8, (0 << 5) | (2 << 2) | 2
+        nextreg NR_COPPER_DATA8, (0 << 5) | (1 << 2) | 2
+
+        ; Line 128: murky dark seabed brown (lower screen blends with seabed!)
+        nextreg NR_COPPER_DATA8, $80
+        nextreg NR_COPPER_DATA8, 128
+        nextreg NR_COPPER_DATA8, NR_FALLBACK_COL
+        nextreg NR_COPPER_DATA8, (2 << 5) | (1 << 2) | 0
 
         ; Wait until next VBlank reset
         nextreg NR_COPPER_DATA8, $FF

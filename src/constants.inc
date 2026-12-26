@@ -67,8 +67,8 @@ RADIUS_TO_SPRITE    EQU $C400   ; 516 B: [pat, sx, sy, offset] x 129 (for future
 FOG_LUT             EQU $C700   ; 256 B: quantized depth -> (fog_row << 4)
 SPRITE_BUF          EQU $C800   ; 640 B: 128 hardware sprites (0..119 enemies, 120..127 HUD)
 
-; Active visible hardware sprite pool (120 terrain/enemy slots; 120..127 = HUD)
-MAX_SPHERES         EQU 120
+; Active visible hardware sprite pool (114 terrain; 114..119 water FX; 120..127 HUD)
+MAX_SPHERES         EQU 114
 VIS_ATTR0           EQU $CB00   ; 128 B (120 used): screen_x lo
 VIS_ATTR1           EQU $CB80   ; 128 B (120 used): screen_y lo
 VIS_ATTR2           EQU $CC00   ; 128 B (120 used): (fog_row << 4) | x_msb
@@ -110,8 +110,10 @@ RING2_SIZE          EQU 9       ; Pass 3: 9x9 far horizon ring (skips Ring-1 cor
 RING2_HALF          EQU 4
 RING2_STEP          EQU 4
 
-; --- HUD pattern indices (slots 96..99, leaving 100..127 = 28 slots free for enemies!) ---
+; --- HUD & Water FX pattern indices (96..101; 102..127 = 26 slots free for enemies!) ---
 PAT_HUD_RETICLE     EQU 96
 PAT_HUD_HORIZON     EQU 97
 PAT_HUD_SPEED       EQU 98
 PAT_HUD_CHEVRON     EQU 99
+PAT_FX_BUBBLE       EQU 100
+PAT_FX_FOAM         EQU 101

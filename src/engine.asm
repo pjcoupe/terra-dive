@@ -74,7 +74,7 @@ engine_render_frame:
         ld      (lod_ring), a           ; Ring 0 (small D=64 circles!)
         ld      (cur_diam_shift), a
         ld      (hole_span), a
-        ld      a, 68                   ; Reserve 52 sprites for Ring 1 & Ring 2!
+        ld      a, 64                   ; Reserve 50 sprites for Ring 1 & Ring 2!
         ld      (cur_max_spheres), a
         ld      a, RING0_SIZE
         ld      (lod_grid_size), a
@@ -153,7 +153,7 @@ engine_render_frame:
         ld      (lod_ring), a           ; Ring 1
         xor     a
         ld      (cur_diam_shift), a     ; 1x (cur_diam = 128)
-        ld      a, 98                   ; Reserve at least 22 sprites for Ring 2 horizon!
+        ld      a, 92                   ; Reserve at least 22 sprites for Ring 2 horizon!
         ld      (cur_max_spheres), a
         ld      a, RING1_SIZE
         ld      (lod_grid_size), a
@@ -336,7 +336,8 @@ engine_render_frame:
         djnz    .hide_loop
 
 .hud_step:
-        ; 5. Populate cockpit HUD sprites in slots 120..127
+        ; 5. Populate water FX particles (slots 114..119) & cockpit HUD (120..127)
+        call    fx_build_sprites
         call    sprites_build_hud
         ret
 
