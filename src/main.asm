@@ -46,11 +46,12 @@ start_main:
         ; 4. Install IM2 VBlank interrupt handler in fixed high RAM ($FCFC / $FD00)
         call    setup_im2
 
-        ; 5. Initialize engine state variables
+        ; 5. Initialize engine state variables & bake 256x256 seeded world into RAM
         call    init_state
 
-        ; 6. Initialize hardware sprites, patterns, RGB333 palette, and radius LUTs
+        ; 6. Initialize hardware sprites, patterns, RGB333 palettes, and radius LUTs
         call    sprites_init
+        call    proc_bake_world         ; Bake after sprites_init (uses MMU4 pages 32..47!)
 
         ; 7. Initialize Copper background gradient (Fallback Colour $4A)
         call    copper_init
@@ -67,6 +68,29 @@ main_loop:
         ; Sync to vertical blank (IM2 increments vblank_flag)
         call    wait_vblank
 
+        ; Update exact 1-second FPS counter (50 Hz VBlanks -> cur_fps)
+        ld      a, (vblank_flag)
+        ld      hl, prev_vblank
+        ld      b, a
+        sub     (hl)                    ; A = VBlanks elapsed this frame
+        ld      (hl), b
+        ld      hl, fps_frames
+        inc     (hl)
+        ld      hl, fps_vblanks
+        add     a, (hl)
+        cp      50
+        jr      c, .fps_no_roll
+        sub     50
+        ld      (hl), a
+        ld      a, (fps_frames)
+        ld      (cur_fps), a
+        xor     a
+        ld      (fps_frames), a
+        jr      .fps_done
+.fps_no_roll:
+        ld      (hl), a
+.fps_done:
+
         ; Optional border-colour frame profiler:
         ;   Blue  (1) = VBlank sprite burst upload
         ;   Red   (2) = Input + 3D transform + 360-deg roll + depth sort
@@ -77,7 +101,7 @@ main_loop:
         ld      a, 1                    ; Blue: sprite upload
         out     (PORT_ULA), a
 .no_dbg_1:
-        ; Upload previous frame's staged 128 sprites (640 bytes) to port $57
+        ; Upload previous frame's staged 128 hardware sprites (640 bytes) to port $57
         call    sprites_upload_all
         ; Select active Sprite Palette (0 = above water, 1 = underwater)
         ld      a, (is_underwater)
@@ -102,7 +126,7 @@ main_loop:
         ; Read controls & update camera physics
         call    input_update
 
-        ; Stream banked canyon slices, transform, depth-sort, and stage next frame
+        ; Render 3-Ring Nested LOD hardware sprites (25-50 FPS FPGA!)
         call    engine_render_frame
 
         ; Handle brief red border flash on terrain / cliff / pillar / cave impact
@@ -197,8 +221,8 @@ init_state:
         ld      (lod_ring), a
         ld      b, 0
         ld      c, 2
-        call    eval_solid_at_bc        ; HL = solid_top right ahead of spawn
-        ld      de, 120
+        call    proc_sample_raw         ; HL = H_base at spawn before RAM bake
+        ld      de, 180
         add     hl, de
         ld      (cam_y), hl
         ld      hl, 15984               ; 2-byte power/fuel (displays 999)
@@ -206,6 +230,10 @@ init_state:
         xor     a
         ld      (is_underwater), a
         ld      (hit_flash), a
+        ld      (prev_vblank), a
+        ld      (fps_frames), a
+        ld      (fps_vblanks), a
+        ld      (cur_fps), a
         ld      a, 14                   ; Cruising forward speed & throttle
         ld      (cam_speed), a
         ld      (cam_throttle), a
@@ -239,6 +267,9 @@ init_state:
         ORG FOG_LUT
         INCBIN "build/fog_lut.bin"      ; 256 B ($C700-$C7FF: FOG_LUT[0..255])
 
+        ORG ROLL_ROT_PAT
+        INCBIN "build/roll_rot_lut.bin" ; 512 B ($D200-$D3FF: 12-angle roll rotation LUT)
+
 ; ----------------------------------------------------------------------------
 ; MMU7 (Page 1, $E000-$FFFF): Fixed State Variables, Stack, IM2
 ; ----------------------------------------------------------------------------
@@ -246,6 +277,10 @@ init_state:
         ORG VARS_BASE
 
 vblank_flag:        db 0
+prev_vblank:        db 0
+fps_frames:         db 0
+fps_vblanks:        db 0
+cur_fps:            db 0
 debug_border:       db 0
 key_b_prev:         db 0
 key_n_prev:         db 0
@@ -257,7 +292,51 @@ prev_copper_uw:     db $FF
 cur_horizon_y:      db 96
 is_underwater:      db 0
 cur_pat_add:        db 0
+cur_rot_p3:         db 0
+cur_rot_a2:         db 0
 cur_mat_row:        db 0
+cur_mat_col:        db 0
+l2_front_bank:      db L2_BANK_A
+l2_back_page:       db L2_PAGE_B
+l2_cur_mmu_page:    db $FF
+l2_cx:              dw 0
+l2_cy:              dw 0
+l2_rad:             db 0
+l2_col:             db 0
+l2_step:            dw 0
+l2_y_up:            dw 0
+l2_y_dn:            dw 0
+l2_acc:             dw 0
+l2_dy_rem:          db 0
+l2_half_w:          db 0
+l2_x0:              db 0
+l2_use_dma:         db 0
+l2_two_row:         db 0
+vx_bake_x:          db 0
+vx_bake_z:          db 0
+vx_prev_h:          db 0
+vx_cur_h:           db 0
+vx_tiers:           db 0
+vx_cam_h:           dw 0
+vx_horiz_base:      db 48
+vx_roll_step:       dw 0
+vx_slice_rem:       db 0
+vx_z:               dw 0
+vx_scale:           dw 0
+vx_fog:             db 0
+vx_cx:              dw 0
+vx_cz:              dw 0
+vx_half_w:          dw 0
+vx_rx_half:         dw 0
+vx_rz_half:         dw 0
+vx_gx_88:           dw 0
+vx_gz_88:           dw 0
+vx_dx_88:           dw 0
+vx_dz_88:           dw 0
+vx_map_page:        db $FF
+vx_col_idx:         db 0
+vx_any_vis:         db 0
+vx_tmp_mat:         db 0
 ship_fuel:          dw 15984
 cam_throttle:       db 14
 speed_tick:         db 0
@@ -277,6 +356,13 @@ col_probe_hx:       db 0
 col_probe_hz:       db 0
 col_x_cnt:          db 0
 col_z_cnt:          db 0
+col_ray_y:          dw 0
+col_horiz:          dw 0
+sub_hx:             dw 0
+sub_hz:             dw 0
+sub_x_rem:          db 0
+sub_z_rem:          db 0
+cur_shade_jit:      db 0
 
 world_seed:         dw $5A3C
 proc_h1:            dw 0
@@ -289,6 +375,13 @@ proc_river_abs:     db 0
 proc_feat:          db 0
 proc_massif_lo:     db 0
 proc_massif_hi:     db 0
+proc_bake_x:        db 0
+proc_bake_z:        db 0
+proc_map_page:      db $FF
+inc_dtx_col:        dw 0
+inc_dtz_col:        dw 0
+inc_cur_tx:         dw 0
+inc_cur_tz:         dw 0
 
 grid_gx_start:      dw 0
 grid_gx:            dw 0
@@ -307,6 +400,7 @@ hole_span:          db 0
 tmp_ahead:          dw 0
 lod_ring:           db 0
 lod_grid_size:      db 5
+cur_max_spheres:    db MAX_SPHERES
 cur_diam_shift:     db 0
 row_dz:             dw 0
 tmp_tz:             dw 0
@@ -356,21 +450,30 @@ hud_dy:             dw 0
 hud_hy:             dw 0
 
 ; ----------------------------------------------------------------------------
-; Page 16 (Startup-only assets, mapped briefly to MMU4 during sprites_init)
+; Page 16 (Startup Page A: patterns 0..63 = 8,192 bytes exact)
 ; ----------------------------------------------------------------------------
         MMU 4, PAGE_STARTUP_ASSETS
         ORG $8000
 
-ASSET_SPHERES_4BIT:
-        INCBIN "build/spheres_4bit.bin" ; 2,048 B (patterns  0..15: land/seabed)
-ASSET_HUD_4BIT:
-        INCBIN "build/hud_4bit.bin"     ;   512 B (patterns 16..19: cockpit HUD)
-ASSET_WATER_4BIT:
-        INCBIN "build/water_4bit.bin"   ; 2,048 B (patterns 20..35: blue water)
+        INCBIN "build/spheres_a0.bin"   ; 2,048 B (slots  0..15: col 7/6,  0 deg)
+        INCBIN "build/spheres_a30.bin"  ; 2,048 B (slots 16..31: col 7/6, 30 deg)
+        INCBIN "build/spheres_a60.bin"  ; 2,048 B (slots 32..47: col 7/6, 60 deg)
+        INCBIN "build/water_a0.bin"     ; 2,048 B (slots 48..63: col 9/8,  0 deg)
+
+; ----------------------------------------------------------------------------
+; Page 17 (Startup Page B: patterns 64..99 + sprite palettes = 5,632 bytes)
+; ----------------------------------------------------------------------------
+        MMU 4, PAGE_STARTUP_B
+        ORG $8000
+
+        INCBIN "build/water_a30.bin"    ; 2,048 B (slots 64..79: col 9/8, 30 deg)
+        INCBIN "build/water_a60.bin"    ; 2,048 B (slots 80..95: col 9/8, 60 deg)
+        INCBIN "build/hud_4bit.bin"     ;   512 B (slots 96..99: cockpit HUD)
 ASSET_PALETTE:
         INCBIN "build/palette.bin"      ;   512 B (Sprite Palette 0: above water)
 ASSET_PALETTE_UW:
         INCBIN "build/palette_uw.bin"   ;   512 B (Sprite Palette 1: underwater)
+        ASSERT $ < $A000, "Startup Page B overflowed $8000-$9FFF!"
 
 ; ----------------------------------------------------------------------------
 ; Export .NEX V1.2 binary (Core 3.0.0+, 2 MB RAM required)

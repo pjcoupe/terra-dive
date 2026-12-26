@@ -170,6 +170,7 @@ input_update:
         ld      hl, $5A3C
 .save_seed:
         ld      (world_seed), hl
+        call    proc_bake_world         ; Re-bake 256x256 seeded world into pages 32..47!
         ld      hl, 15984               ; Refill 2-byte power/fuel (999 displayed) on new world
         ld      (ship_fuel), hl
         jr      .check_border_toggle
@@ -315,213 +316,54 @@ input_update:
 
 .check_ground_clearance:
         ; ====================================================================
-        ; Bulletproof 3-Probe 3D Collision Detection:
-        ;   Probe 1: Cockpit Nose (64 units ahead along heading) — stops you
-        ;            the exact moment your windshield hits a mountain/cliff/pillar
-        ;            BEFORE the sphere ever clips past Z_NEAR (48)!
-        ;   Probe 2: Nearest Even Peak/Pillar cell at Nose (hx&$FE, hz&$FE) —
-        ;            catches all 6-tier mountain spires & rock pillars (even coords)
-        ;   Probe 3: Ship Body (cam_x, cam_z) — catches vertical dive/climb!
+        ; Exact Point-Blank (Distance 0) 3D Collision at (cam_x, cam_y, cam_z):
+        ;   Uses rounded cell coords ((cam_x + 16) >> 5, (cam_z + 16) >> 5) so
+        ;   collision aligns strictly with the center of the rendered sphere
+        ;   you are physically touching (never snapping onto side pillars!).
         ; ====================================================================
         ld      a, 1
-        ld      (lod_ring), a           ; Consistent terrain height
+        ld      (lod_ring), a
 
-        ; Compute nose world position: nose = cam + 64 * (sin(yaw), cos(yaw))
-        ld      a, (cam_yaw)
-        call    load_angle_trig         ; BC = sin(yaw), DE = cos(yaw)
-        push    bc                      ; Save sin(yaw)
-
-        ld      c, e
-        ld      b, d                    ; BC = cos(yaw)
-        ld      hl, 64
-        call    mul_s16_trig
-        ld      de, (cam_z)
+        ; hx = (cam_x + 16) >> 5
+        ld      hl, (cam_x)
+        ld      de, 16
         add     hl, de
         sra     h : rr l
         sra     h : rr l
         sra     h : rr l
         sra     h : rr l
-        sra     h : rr l                ; nose_hz = nose_z >> 5
-        ld      a, l
-        ld      (col_nose_hz), a
-
-        pop     bc                      ; Restore sin(yaw)
-        ld      hl, 64
-        call    mul_s16_trig
-        ld      de, (cam_x)
-        add     hl, de
         sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l                ; nose_hx = nose_x >> 5
         ld      a, l
         ld      (col_nose_hx), a
 
-        ; --- 3x3 Half-Grid Footprint around Cockpit Nose (catches EVERY adjacent
-        ;     mountain peak, cliff, pillar, & overhang from ANY approach angle!) ---
-        ; Initialize col_solid_top = -32000 ($8300) and col_feat_best = 0
-        ld      hl, -32000
-        ld      (col_solid_top), hl
-        xor     a
-        ld      (col_feat_best), a
-
-        ; Outer loop: dz_off = -1, 0, +1 (3 rows)
-        ld      a, (col_nose_hz)
-        dec     a
-        ld      (col_probe_hz), a
-        ld      a, 3
-        ld      (col_z_cnt), a
-.col_z_loop:
-        ld      a, (col_nose_hx)
-        dec     a
-        ld      (col_probe_hx), a
-        ld      a, 3
-        ld      (col_x_cnt), a
-.col_x_loop:
-        ld      a, (col_probe_hx)
-        ld      b, a
-        ld      a, (col_probe_hz)
-        ld      c, a
-        call    eval_solid_at_bc        ; HL = solid_top, DE = H_base, A = proc_feat
-
-        ; If this cell has a rock arch (feat == 3), record it for ceiling check
-        cp      3
-        jr      nz, .col_not_arch
-        ld      (col_feat_best), a
-        ld      (col_base_y), de
-.col_not_arch:
-        ; Keep maximum solid_top across the entire 3x3 nose footprint
-        ex      de, hl                  ; DE = candidate solid_top
-        ld      hl, (col_solid_top)
-        call    cmp_s16_lt              ; If col_solid_top < DE -> update!
-        jr      nc, .col_next_x
-        ld      (col_solid_top), de
-
-.col_next_x:
-        ld      hl, col_probe_hx
-        inc     (hl)
-        ld      hl, col_x_cnt
-        dec     (hl)
-        jr      nz, .col_x_loop
-
-        ld      hl, col_probe_hz
-        inc     (hl)
-        ld      hl, col_z_cnt
-        dec     (hl)
-        jr      nz, .col_z_loop
-
-        ; Also check Ship Body cell (cam_x >> 5, cam_z >> 5) for vertical hover dive
-        ld      hl, (cam_x)
-        sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l
-        sra     h : rr l
-        ld      b, l
+        ; hz = (cam_z + 16) >> 5
         ld      hl, (cam_z)
+        ld      de, 16
+        add     hl, de
         sra     h : rr l
         sra     h : rr l
         sra     h : rr l
         sra     h : rr l
         sra     h : rr l
         ld      c, l
-        call    eval_solid_at_bc
-        ex      de, hl
-        ld      hl, (col_solid_top)
-        call    cmp_s16_lt
-        jr      nc, .do_col_test
-        ld      (col_solid_top), de
+        ld      a, (col_nose_hx)
+        ld      b, a
 
-.do_col_test:
-        ; Compare cam_y against max solid_top across all 3 probes:
-        ; If cam_y < col_solid_top -> COLLISION!
-        ld      de, (col_solid_top)
+        call    eval_solid_at_bc        ; HL = solid_top at exact ship (hx, hz)
+        ld      (col_solid_top), hl
+
+        ; Point-blank compare: if cam_y < col_solid_top -> IMPACT!
+        ex      de, hl                  ; DE = col_solid_top
         ld      hl, (cam_y)
-        call    cmp_s16_lt              ; Carry = 1 if HL < DE (signed)
-        jr      nc, .check_arch_col     ; Above all solid terrain -> check cave/arch ceiling!
-
-        ; --- Ground / Cliff / Mountain Peak / Pillar Impact! ---
-        ; Stop ALL movement immediately and bounce back 1 m!
-        ld      hl, (col_solid_top)
-        ld      de, -24
-        add     hl, de
-        ex      de, hl                  ; DE = solid_top - 24
-        ld      hl, (prev_cam_y)
         call    cmp_s16_lt
-        jr      c, .wall_crash
+        jr      nc, .col_after_ground
 
-        ; Hit ground/slope from above: stop all movement + bounce up & back 1 m
-        ld      hl, (col_solid_top)
-        ld      de, 12
-        add     hl, de
-        ld      (cam_y), hl
-        call    collision_stop_and_bounce
-        jp      .col_after_ground
-
-.wall_crash:
-        ; Hard horizontal impact with cliff wall, mountain, rock pillar, or arch face!
+        ; Point-blank impact! Stop all movement and bounce back 1 m
         ld      hl, (prev_cam_x)
         ld      (cam_x), hl
         ld      hl, (prev_cam_z)
         ld      (cam_z), hl
         ld      hl, (prev_cam_y)
-        ld      (cam_y), hl
-        call    collision_stop_and_bounce
-        jp      .col_after_ground
-
-.check_arch_col:
-        ; 2. Check Fly-Through Rock Arch / Cave Ceiling (col_feat_best == 3)
-        ;    Solid rock slab occupies [H_base + 122 .. H_base + 248]
-        ld      a, (col_feat_best)
-        cp      3
-        jr      nz, .col_after_ground
-
-        ; If cam_y < H_base + 122 -> safely flying UNDERNEATH the cave/arch!
-        ld      hl, (col_base_y)
-        ld      de, 122
-        add     hl, de
-        ld      (col_arch_bot), hl
-        ex      de, hl
-        ld      hl, (cam_y)
-        call    cmp_s16_lt
-        jr      c, .col_after_ground
-
-        ; If cam_y >= H_base + 248 -> safely flying ABOVE the arch!
-        ld      hl, (col_base_y)
-        ld      de, 248
-        add     hl, de
-        ld      (col_arch_top), hl
-        ex      de, hl
-        ld      hl, (cam_y)
-        call    cmp_s16_lt
-        jr      nc, .col_after_ground
-
-        ; Inside the solid rock arch slab! Check whether we came from below, above, or front:
-        ld      hl, (prev_cam_y)
-        ld      de, (col_arch_bot)
-        call    cmp_s16_lt
-        jr      c, .hit_arch_underside
-        ld      hl, (prev_cam_y)
-        ld      de, (col_arch_top)
-        call    cmp_s16_lt
-        jr      nc, .hit_arch_top
-        jr      .wall_crash
-
-.hit_arch_underside:
-        ; Bumped cave ceiling from underneath -> stop all movement + bounce down & back 1 m
-        ld      hl, (col_arch_bot)
-        ld      de, -12
-        add     hl, de
-        ld      (cam_y), hl
-        call    collision_stop_and_bounce
-        jr      .col_after_ground
-
-.hit_arch_top:
-        ; Touched top of rock arch from above -> stop all movement + bounce up & back 1 m
-        ld      hl, (col_arch_top)
-        ld      de, 12
-        add     hl, de
         ld      (cam_y), hl
         call    collision_stop_and_bounce
 
@@ -562,13 +404,13 @@ eval_solid_at_bc:
         ld      (col_tiers), a
         push    hl                      ; Save H_base for DE return
 
-        ld      de, 74                  ; Ground sphere top + ship hull clearance
+        ld      de, 56                  ; Exact visible top surface of ground sphere (center+32 + R=24..32)
         add     hl, de
 
         ld      a, (proc_feat)
-        cp      2                       ; Protruding rock pillar (+160)
+        cp      2                       ; Protruding rock pillar (+92 -> matches H_base+124+17)
         jr      nz, .es_not_pillar
-        ld      de, 160
+        ld      de, 92
         add     hl, de
         jr      .es_done
 .es_not_pillar:
@@ -581,7 +423,7 @@ eval_solid_at_bc:
         or      a
         jr      z, .es_done
         ld      d, a
-        ld      e, 46                   ; Matches 6-tier stacked alpine peak height (+46..+276)
+        ld      e, 28                   ; Matches tightened 4-tier alpine peak height (+28..+112)
         mul     d, e
         add     hl, de
 .es_done:

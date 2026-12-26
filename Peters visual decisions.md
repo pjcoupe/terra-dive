@@ -21,8 +21,8 @@ Living record of visual design choices, experiments, and locked-in visual rules 
    - **Light Green → Medium Green → Dark Green** across elevation bands (`10..144`).
    - **Warm Mountain Brown → Dark Mountain Brown → Light Rocky Brown** for steep cliffs, high ridges, and tapering stacked pyramid peaks.
    - All materials fade across 4 smooth depth-fog steps into the light-blue sky at the horizon.
-3. **3-Ring Nested LOD (`S = 32` / `64` / `128`) with High-Res Craggy Mid-Field** ([engine.asm](src/engine.asm)):
-   - **Ring 0 (`7×7`, `S = 32`, `D = 64`, craggy)**: expanded high-res close + mid-field using crisp smaller circles with craggy Perlin/noise micro-detail (2× the area of the earlier `5×5` ring).
-   - **Ring 1 (`7×7`, `S = 64`, `D = 128`, craggy)**: outer-mid rolling hills, beaches, and stacked pyramid peaks, also using the craggy micro-detail octave.
-   - **Ring 2 (`9×9`, `S = 128`, `D = 256`)**: far horizon out to `Z_FAR = 2,040`.
-   - All 3 rings align their top surfaces flush at `H + 64`.
+3. **Dense Small-Circle Scenery (No Overhangs or Tunnels)** ([engine.asm](src/engine.asm), [procedural.asm](src/procedural.asm)):
+   - Removed overhangs and rock-arch tunnels (too visually cluttered / hard to read).
+   - **Ring 0 (`9×9` = 81 small `D = 64` circles, `S = 32`)**: maximizes small-circle count across close + mid-field, each with craggy micro-detail and subtle world-locked per-circle shade variation.
+   - **Ring 1 (`9×9` minus `7×7` core, `S = 64`, `D = 128`)**: outer-mid terrain + crisp tapering peak tips.
+   - **Ring 2 (`9×9` minus Ring-1 core, `S = 128`, `D = 256`)**: far horizon out to `Z_FAR = 2,040`.

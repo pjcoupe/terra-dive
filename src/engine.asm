@@ -21,6 +21,16 @@ engine_render_frame:
         ; 1. Precompute roll, yaw, and pitch sin/cos factors once per frame
         call    math_load_camera_trig
 
+        ; 1b. Look up 12-angle (30-deg) world-locked jagged sprite rotation from cam_roll
+        ld      a, (cam_roll)
+        ld      l, a
+        ld      h, high ROLL_ROT_PAT
+        ld      a, (hl)
+        ld      (cur_rot_p3), a         ; 0, 8, or 16 (Attr 3 offset for 0/30/60 deg)
+        inc     h                       ; high ROLL_ROT_ATTR2
+        ld      a, (hl)
+        ld      (cur_rot_a2), a         ; $00, $0E, $0C, or $02 (hardware 90-deg rot bits)
+
         ; 2. Reset active sphere counter and clear 64-entry depth bucket heads to $FF
         xor     a
         ld      (vis_count), a
@@ -32,38 +42,40 @@ engine_render_frame:
         ldir
 
         ; ====================================================================
-        ; PASS 1: Ring 0 — High-Res Close+Mid Field (7x7, S = 32, D = 64, craggy!)
+        ; PASS 1: Ring 0 — Dense 9x9 = 81 Small High-Res Circles (S=32, D=64!)
+        ;         Each small circle has craggy micro-detail & subtle shade jitter
         ; ====================================================================
-        ld      hl, 152
+        ld      hl, 184
         ld      a, (cam_pitch)
         bit     7, a
         jr      z, .r0_ahead_ok
         cp      -10 & $FF
         jr      nc, .r0_ahead_ok
-        ld      hl, 96
+        ld      hl, 112
 .r0_ahead_ok:
         ld      (tmp_ahead), hl
 
         call    calc_halfgrid_center    ; Returns DE = hx_center, HL = hz_center
-        ; Save Ring 0 X bounds
         push    hl
         ex      de, hl
-        ld      de, -RING0_HALF         ; -2
+        ld      de, -RING0_HALF         ; -4
         add     hl, de
         ld      (r0_hx_min), hl
         ld      (grid_gx_start), hl
-        pop     hl                      ; HL = hz_center
+        pop     hl
 
         push    hl
-        ld      de, -RING0_HALF
+        ld      de, -RING0_HALF         ; -4
         add     hl, de
         ld      (r0_hz_min), hl
         pop     hl
 
         xor     a
-        ld      (lod_ring), a           ; Ring 0
-        ld      (cur_diam_shift), a     ; 1x (cur_diam = 64)
-        ld      (hole_span), a          ; 0 = no hole skip in Pass 1
+        ld      (lod_ring), a           ; Ring 0 (small D=64 circles!)
+        ld      (cur_diam_shift), a
+        ld      (hole_span), a
+        ld      a, 68                   ; Reserve 52 sprites for Ring 1 & Ring 2!
+        ld      (cur_max_spheres), a
         ld      a, RING0_SIZE
         ld      (lod_grid_size), a
         ld      de, RING0_STEP          ; +1
@@ -141,6 +153,8 @@ engine_render_frame:
         ld      (lod_ring), a           ; Ring 1
         xor     a
         ld      (cur_diam_shift), a     ; 1x (cur_diam = 128)
+        ld      a, 98                   ; Reserve at least 22 sprites for Ring 2 horizon!
+        ld      (cur_max_spheres), a
         ld      a, RING1_SIZE
         ld      (lod_grid_size), a
         ld      de, RING1_STEP          ; +2
@@ -197,7 +211,7 @@ engine_render_frame:
         ld      (grid_gx_start), hl
         pop     hl
 
-        ; Set hole skip = inner core of Ring 1: [r1_min+2 .. r1_min+10] (span = 9)
+        ; Set hole skip = inner core of 7x7 Ring 1: [r1_min+2 .. r1_min+10] (span = 9)
         ld      de, (r1_hx_min)
         inc     de
         inc     de
@@ -213,6 +227,8 @@ engine_render_frame:
         ld      (lod_ring), a           ; Ring 2
         ld      a, 1
         ld      (cur_diam_shift), a     ; 2x (128 << 1 = 256!)
+        ld      a, MAX_SPHERES          ; Use full 120-sprite pool!
+        ld      (cur_max_spheres), a
         ld      a, RING2_SIZE
         ld      (lod_grid_size), a
         ld      de, RING2_STEP          ; +4
@@ -367,12 +383,36 @@ calc_halfgrid_center:
 ; Shared grid renderer for Ring 0 (5x5), Ring 1 (7x7), and Ring 2 (9x9).
 ; ============================================================================
 render_lod_grid:
+        ; Precompute per-column incremental yaw steps ONCE per ring:
+        ;   step_world = grid_gx_step << 5 (32, 64, or 128)
+        ;   inc_dtx_col = step_world * cos(yaw), inc_dtz_col = step_world * sin(yaw)
+        ld      de, (grid_gx_step)
+        ld      b, 5
+        bsla    de, b
+        push    de                      ; Save step_world
+        ex      de, hl
+        ld      a, (yaw_cos_lo)
+        ld      c, a
+        ld      a, (yaw_cos_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ld      (inc_dtx_col), hl
+
+        pop     hl                      ; HL = step_world
+        ld      a, (yaw_sin_lo)
+        ld      c, a
+        ld      a, (yaw_sin_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ld      (inc_dtz_col), hl
+
         ld      a, (lod_grid_size)
         ld      (grid_z_rem), a
 
 .row_loop:
+        ld      hl, cur_max_spheres
         ld      a, (vis_count)
-        cp      MAX_SPHERES
+        cp      (hl)
         ret     nc
 
         ; Compute world_z = grid_gz << 5 and world dz = world_z - cam_z
@@ -385,14 +425,74 @@ render_lod_grid:
         sbc     hl, de
         ld      (row_dz), hl
 
+        ; Compute starting world dx = (grid_gx_start << 5) - cam_x
+        ld      de, (grid_gx_start)
+        ld      b, 5
+        bsla    de, b
+        ex      de, hl
+        ld      de, (cam_x)
+        or      a
+        sbc     hl, de
+        ld      (cur_dx), hl
+
+        ; Transform row start (cur_dx, row_dz) by cam_yaw ONCE per row!
+        ld      a, (cam_yaw)
+        or      a
+        jr      nz, .row_do_yaw
+        ld      hl, (cur_dx)
+        ld      (inc_cur_tx), hl
+        ld      hl, (row_dz)
+        ld      (inc_cur_tz), hl
+        jr      .row_yaw_done
+.row_do_yaw:
+        ld      hl, (cur_dx)
+        ld      a, (yaw_sin_lo)
+        ld      c, a
+        ld      a, (yaw_sin_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ld      (tmp_term), hl
+
+        ld      hl, (row_dz)
+        ld      a, (yaw_cos_lo)
+        ld      c, a
+        ld      a, (yaw_cos_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ld      de, (tmp_term)
+        add     hl, de
+        ld      (inc_cur_tz), hl
+
+        ld      hl, (cur_dx)
+        ld      a, (yaw_cos_lo)
+        ld      c, a
+        ld      a, (yaw_cos_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ld      (tmp_term), hl
+
+        ld      hl, (row_dz)
+        ld      a, (yaw_sin_lo)
+        ld      c, a
+        ld      a, (yaw_sin_flags)
+        ld      b, a
+        call    mul_s16_trig
+        ex      de, hl
+        ld      hl, (tmp_term)
+        or      a
+        sbc     hl, de
+        ld      (inc_cur_tx), hl
+.row_yaw_done:
+
         ld      hl, (grid_gx_start)
         ld      (grid_gx), hl
         ld      a, (lod_grid_size)
         ld      (grid_x_rem), a
 
 .col_loop:
+        ld      hl, cur_max_spheres
         ld      a, (vis_count)
-        cp      MAX_SPHERES
+        cp      (hl)
         ret     nc
 
         ; Skip cells strictly inside the previous inner ring's covered core
@@ -424,42 +524,8 @@ render_lod_grid:
         jp      c, .next_col            ; Covered by finer inner ring -> skip!
 
 .not_in_hole:
-        ; Compute world_x = grid_gx << 5 and world dx = world_x - cam_x
-        ld      de, (grid_gx)
-        ld      b, 5
-        bsla    de, b
-        ex      de, hl
-        ld      de, (cam_x)
-        or      a
-        sbc     hl, de
-        ld      (cur_dx), hl
-
-        ld      hl, (row_dz)
-        ld      (cur_dz), hl
-
-        ; --- Full 360-deg Yaw rotation ---
-        ld      a, (cam_yaw)
-        or      a
-        jr      z, .skip_yaw
-
-        ld      hl, (cur_dx)
-        ld      a, (yaw_sin_lo)
-        ld      c, a
-        ld      a, (yaw_sin_flags)
-        ld      b, a
-        call    mul_s16_trig
-        ld      (tmp_term), hl
-
-        ld      hl, (cur_dz)
-        ld      a, (yaw_cos_lo)
-        ld      c, a
-        ld      a, (yaw_cos_flags)
-        ld      b, a
-        call    mul_s16_trig
-        ld      de, (tmp_term)
-        add     hl, de
-        ld      (tmp_tz), hl
-
+        ; Fast depth reject on incremental tz (ZERO multiplies!)
+        ld      hl, (inc_cur_tz)
         bit     7, h
         jp      nz, .next_col
         ld      de, Z_FAR + 128
@@ -467,39 +533,28 @@ render_lod_grid:
         sbc     hl, de
         jp      nc, .next_col
 
-        ld      hl, (cur_dx)
-        ld      a, (yaw_cos_lo)
-        ld      c, a
-        ld      a, (yaw_cos_flags)
-        ld      b, a
-        call    mul_s16_trig
-        ld      (tmp_term), hl
-
-        ld      hl, (cur_dz)
-        ld      a, (yaw_sin_lo)
-        ld      c, a
-        ld      a, (yaw_sin_flags)
-        ld      b, a
-        call    mul_s16_trig
+        ; Fast frustum X-reject BEFORE proc_sample_cell: reject if |tx| > tz + 192!
+        ld      hl, (inc_cur_tx)
+        bit     7, h
+        jr      z, .tx_pos
+        xor     a
+        sub     l
+        ld      l, a
+        sbc     a, a
+        sub     h
+        ld      h, a
+.tx_pos:
+        ld      de, (inc_cur_tz)
         ex      de, hl
-        ld      hl, (tmp_term)
+        ld      bc, 192
+        add     hl, bc                  ; HL = tz + 192
         or      a
-        sbc     hl, de
-        ld      (cur_dx), hl
-        ld      hl, (tmp_tz)
-        ld      (cur_dz), hl
-.skip_yaw:
+        sbc     hl, de                  ; (tz + 192) - |tx|
+        jp      c, .next_col            ; Outside horizontal FOV -> skip cell early!
 
-        ; Wide horizontal reject (|tx| < 1792)
-        ld      hl, (cur_dx)
-        ld      a, h
-        add     a, 7
-        cp      14
-        jp      nc, .next_col
-
-        ld      hl, (cur_dx)
+        ld      hl, (inc_cur_tx)
         ld      (cell_tx), hl
-        ld      hl, (cur_dz)
+        ld      hl, (inc_cur_tz)
         ld      (cell_tz), hl
 
         ; --- Evaluate 2D Seeded Heightfield at half-grid (hx, hz) ---
@@ -511,7 +566,7 @@ render_lod_grid:
         ld      (cell_tiers), a
         ld      (cell_base_y), hl
 
-        ; --- Select Natural Cohesive Material ---
+        ; --- Select Natural Cohesive Hardware Sprite Material ---
         xor     a
         ld      (cur_pat_add), a
         ld      (cur_mat_row), a
@@ -529,12 +584,12 @@ render_lod_grid:
         xor     a
         ld      (cell_tiers), a
         ld      (cur_mat_row), a
-        ld      a, 10                   ; Col 9, Rows 0..3 = Deep Ocean / River Blue
+        ld      a, 24                   ; Slots 48..95 (48>>1 = 24): Col 9/8 Deep Ocean Blue
         ld      (cur_pat_add), a
         jp      .emit_base_now
 
 .pick_land_mat:
-        ; 1. Steep mountains (cell_tiers >= 1): Mountain Brown (shear cliff at sea edge!)
+        ; 1. Steep mountains (cell_tiers >= 1): Mountain Brown
         ld      a, (cell_tiers)
         or      a
         jr      nz, .mtn_base
@@ -589,27 +644,24 @@ render_lod_grid:
         ld      (cur_mat_row), a
         jr      .emit_base_now
 .set_yellow_sand:
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $40
         ld      (cur_mat_row), a
         jr      .emit_base_now
 .set_dark_mtn_brown:
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $80
         ld      (cur_mat_row), a
 
 .emit_base_now:
         ; Top-surface alignment across all 3 rings (all tops at H + 64):
-        ;   Ring 0 (D =  64, R =  32): center +32  -> top = H + 64
-        ;   Ring 1 (D = 128, R =  64): center  +0  -> top = H + 64 (+ stacked peaks)
-        ;   Ring 2 (D = 256, R = 128): center -64  -> top = H + 64 (+ distant peak lift)
         ld      a, (lod_ring)
         or      a
         jr      z, .ring0_emit
         cp      1
-        jr      z, .ring1_emit
+        jp      z, .ring1_emit
 
         ; --- Ring 2 (Far Horizon, D = 256) ---
         ld      hl, (cell_base_y)
@@ -619,13 +671,13 @@ render_lod_grid:
         or      a
         jr      z, .r2_no_peak
         ld      d, a
-        ld      e, 48                   ; Bold distant alpine peak lift (+48..+288!)
+        ld      e, 48                   ; Bold distant alpine peak lift
         mul     d, e
         add     hl, de
         ld      a, (is_underwater)
         or      a
         jr      nz, .r2_no_peak
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $80                  ; Dark Mountain Brown
         ld      (cur_mat_row), a
@@ -637,70 +689,58 @@ render_lod_grid:
         jp      .next_col
 
 .ring0_emit:
-        ; --- Ring 0 (Super-Close High-LOD, D = 64 -> crisp 2x/4x circles, zero gaps!) ---
+        ; --- Ring 0: Crisp small D=64 circle with subtle world-locked shade jitter ---
         ld      hl, (cell_base_y)
-        push    hl                      ; Save true H_base before +32 flush shift
+        push    hl                      ; Save true H_base for peak stack
         ld      de, 32
-        add     hl, de
+        add     hl, de                  ; Top surface flush at H + 64
         ld      (cell_base_y), hl
+
+        ; Subtle world-locked shade variation ($00 or $10 within material's 4 shades)
+        ld      a, (grid_gx)
+        ld      b, a
+        add     a, a
+        add     a, b
+        ld      hl, grid_gz
+        xor     (hl)
+        and     1
+        rlca : rlca : rlca : rlca
+        ld      (cur_shade_jit), a
+
         ld      a, 64
         ld      (cur_diam), a
         call    emit_cell_sphere
-        pop     hl
-        ld      (cell_base_y), hl       ; Restore true H_base for peak stack alignment
 
-        ; Emit stacked pyramid peaks on even (hx, hz) cells so peaks NEVER vanish
-        ; when crossing between Ring 1 (even coords) and Ring 0!
+        xor     a
+        ld      (cur_shade_jit), a
+        pop     hl
+        ld      (cell_base_y), hl
+
+        ; Emit stacked peak/pillar circles on even (hx, hz) cells (matches Ring 1)
         ld      a, (grid_gx)
         ld      hl, grid_gz
         or      (hl)
         and     1
-        jp      nz, .next_col           ; Only even (hx, hz) own pyramid peaks (matches Ring 1)
+        jp      nz, .next_col
         jr      .emit_peak_tiers
 
 .ring1_emit:
-        ; --- Ring 1 (Mid Detail, D = 128 + stacked pyramid peaks) ---
+        ; --- Ring 1 (Mid Detail, D = 128 + stacked small summit circles) ---
         ld      a, 128
         ld      (cur_diam), a
         call    emit_cell_sphere
 
 .emit_peak_tiers:
-        ; 0. Check for FLY-THROUGH NATURAL ROCK ARCH / CAVE CEILING (proc_feat == 3)!
-        ;    Places a solid rock ceiling arch +185 units above the canyon floor / river
-        ;    (leaving a wide flyable tunnel underneath — works both above & underwater!)
+        ; 1. Check for sparse PROTRUDING ROCK PILLAR (proc_feat == 2) in valleys/rivers
         ld      a, (proc_feat)
-        cp      3
-        jr      nz, .check_pillar_feat
-        ld      a, (vis_count)
-        cp      MAX_SPHERES
-        ret     nc
-        ld      hl, (cell_base_y)
-        ld      de, 185                 ; Fly-through tunnel/arch clearance!
-        add     hl, de
-        ld      (cell_base_y), hl
-        ld      a, 116                  ; Wide overlapping arch ceiling sphere
-        ld      (cur_diam), a
-        ld      a, (is_underwater)
-        or      a
-        jr      nz, .arch_mat_done
-        ld      a, 10
-        ld      (cur_pat_add), a
-        ld      a, $80                  ; Dark Mountain Brown rock arch ceiling
-        ld      (cur_mat_row), a
-.arch_mat_done:
-        call    emit_cell_sphere
-        jp      .next_col
-
-.check_pillar_feat:
-        ; 1. Check for occasional PROTRUDING ROCK PILLAR (proc_feat == 2) in valleys/rivers!
         cp      2
-        jr      nz, .check_overhang
-        ; Stack 5 narrow dark-brown rock pillar circles rising straight up (+160 units!)
+        jr      nz, .do_mountain_peaks
         ld      b, 5
         ld      iy, pillar_tier_table
 .pillar_loop:
+        ld      hl, cur_max_spheres
         ld      a, (vis_count)
-        cp      MAX_SPHERES
+        cp      (hl)
         ret     nc
         push    bc
         ld      a, (iy+0)
@@ -712,7 +752,7 @@ render_lod_grid:
         ld      a, (is_underwater)
         or      a
         jr      nz, .pil_mat_done
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $80                  ; Dark Mountain Brown rock pillar
         ld      (cur_mat_row), a
@@ -726,42 +766,8 @@ render_lod_grid:
         djnz    .pillar_loop
         jp      .next_col
 
-.check_overhang:
-        ; 2. Check for occasional CANYON WALL OVERHANG (proc_feat == 1)!
-        cp      1
-        jr      nz, .do_mountain_peaks
-        ld      a, (vis_count)
-        cp      MAX_SPHERES
-        ret     nc
-        ; Emit a connected rocky lip jutting out laterally (+32 in X, +44 up, D = 76)
-        ld      hl, (cell_tx)
-        push    hl
-        ld      de, 32
-        add     hl, de
-        ld      (cell_tx), hl
-        ld      hl, (cell_base_y)
-        push    hl
-        ld      de, 44
-        add     hl, de
-        ld      (cell_base_y), hl
-        ld      a, 76
-        ld      (cur_diam), a
-        ld      a, (is_underwater)
-        or      a
-        jr      nz, .ovh_mat_done
-        ld      a, 10
-        ld      (cur_pat_add), a
-        ld      a, $80                  ; Dark Mountain Brown overhang lip
-        ld      (cur_mat_row), a
-.ovh_mat_done:
-        call    emit_cell_sphere
-        pop     hl
-        ld      (cell_base_y), hl
-        pop     hl
-        ld      (cell_tx), hl
-
 .do_mountain_peaks:
-        ; 3. Stacked Towering Pyramid Peak Tiers (1..5 -> up to +190 above highland ridge!)
+        ; 2. Crisp tapering small-circle mountain summits
         ld      a, (cell_tiers)
         or      a
         jp      z, .next_col
@@ -770,8 +776,9 @@ render_lod_grid:
         ld      c, 1
         ld      iy, peak_tier_table
 .tier_loop:
+        ld      hl, cur_max_spheres
         ld      a, (vis_count)
-        cp      MAX_SPHERES
+        cp      (hl)
         ret     nc
 
         push    bc
@@ -788,7 +795,7 @@ render_lod_grid:
         jr      nz, .tier_mat_done
 
         ld      a, c
-        cp      5
+        cp      4
         jr      nc, .tier_tip
         cp      2
         jr      nc, .tier_dark_brown
@@ -798,13 +805,13 @@ render_lod_grid:
         ld      (cur_mat_row), a
         jr      .tier_mat_done
 .tier_dark_brown:
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $80                  ; Dark Mountain Brown
         ld      (cur_mat_row), a
         jr      .tier_mat_done
 .tier_tip:
-        ld      a, 10
+        ld      a, 24
         ld      (cur_pat_add), a
         ld      a, $C0                  ; Light Rocky Brown summit tip
         ld      (cur_mat_row), a
@@ -820,6 +827,17 @@ render_lod_grid:
         djnz    .tier_loop
 
 .next_col:
+        ; Step incremental yaw coordinates (22 T-states instead of 4x mul_s16_trig!)
+        ld      hl, (inc_cur_tx)
+        ld      de, (inc_dtx_col)
+        add     hl, de
+        ld      (inc_cur_tx), hl
+
+        ld      hl, (inc_cur_tz)
+        ld      de, (inc_dtz_col)
+        add     hl, de
+        ld      (inc_cur_tz), hl
+
         ld      hl, (grid_gx)
         ld      de, (grid_gx_step)
         add     hl, de
@@ -839,23 +857,22 @@ render_lod_grid:
         jp      nz, .row_loop
         ret
 
-; Towering 6-tier stacked alpine pyramid peak table: (dy_step_up, sphere_diameter)
-; Total rise = +254 above highland massif -> summits soar to ~+800!
+; Tightly stacked alpine peak table: (dy_step_up, sphere_diameter)
+; Steps <= 24 world units so adjacent 8x-clamped (128px) circles NEVER separate at point-blank!
 peak_tier_table:
-        db 62, 112
-        db 54, 96
-        db 46, 78
-        db 38, 60
-        db 30, 42
-        db 24, 26
+        db 48, 96
+        db 24, 80
+        db 22, 64
+        db 20, 48
 
-; Freestanding protruding rock pillar / sea-stack table: (dy_step_up, diameter)
+; Tightly stacked rock pillar / sea-stack table: (dy_step_up, diameter)
+; Steps <= 22 world units (<= 110px at dz=32 < 128px 8x max!) -> 100% joined up close!
 pillar_tier_table:
-        db 40, 62
-        db 36, 54
-        db 32, 46
-        db 28, 38
-        db 24, 28
+        db 48, 66
+        db 22, 58
+        db 20, 50
+        db 18, 42
+        db 16, 34
 
 ; ----------------------------------------------------------------------------
 ; emit_cell_sphere
@@ -1084,9 +1101,17 @@ emit_cell_sphere:
         ld      a, (cur_z_idx)
         ld      l, a
         ld      h, high FOG_LUT
-        ld      a, (hl)
+        ld      a, (hl)                 ; Base 4-step depth shade ($00, $10, $20, $30)
+        ld      hl, cur_shade_jit
+        add     a, (hl)                 ; Apply subtle per-sub-circle shade offset (+$00 or +$10)
+        cp      $40
+        jr      c, .shade_ok
+        ld      a, $30                  ; Clamp within this material's 4-row shade block!
+.shade_ok:
         ld      hl, cur_mat_row
         or      (hl)
+        ld      hl, cur_rot_a2
+        or      (hl)                    ; Apply hardware 90-deg rotation bits (Attr2 bits 3-1)!
         or      b
         ld      d, high VIS_ATTR2
         ld      (de), a
@@ -1104,6 +1129,8 @@ emit_cell_sphere:
         ld      a, (hl)
         ld      hl, cur_pat_add
         add     a, (hl)
+        ld      hl, cur_rot_p3
+        add     a, (hl)                 ; Apply 0/30/60-deg baked angle bank offset!
         ld      b, a
         ld      a, e
         add     a, low VIS_ATTR3

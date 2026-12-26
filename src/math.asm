@@ -200,21 +200,29 @@ mul_s16_u88:
         mul     d, e            ; DE = H * C
         add     de, a           ; DE = (HL * C) >> 8
 
-        ; If B != 0 (near depth where inv_z >= 1.0), add HL * B
+        ; If B != 0 (near depth where inv_z >= 1.0), add |HL| * B via Z80N MUL D,E!
         ld      a, b
         or      a
         jr      z, .no_int
-        ; Fast loop (B is at most 2 for Z_NEAR=64, FOV=160)
-        push    bc
-.int_loop:
-        ex      de, hl
-        add     hl, de          ; HL_acc += |HL_orig|
-        ex      de, hl
-        dec     b
-        jr      nz, .int_loop
-        pop     bc
+        push    de                      ; Save fractional result (HL * C) >> 8
+        ; Compute |HL| * B = ((H * B) << 8) + (L * B)
+        ld      d, l
+        ld      e, b
+        mul     d, e                    ; DE = L * B
+        ld      a, d                    ; Save high byte of L * B
+        ld      d, h
+        ld      h, e                    ; H_tmp = low byte of L * B
+        ld      e, b
+        mul     d, e                    ; E = low byte of H * B
+        add     a, e                    ; A = high byte of |HL| * B
+        ld      l, h                    ; L = low byte of |HL| * B
+        ld      h, a                    ; HL = |HL| * B
+        pop     de                      ; DE = (HL * C) >> 8
+        add     hl, de                  ; HL = total |result|
+        jr      .done_mag
 .no_int:
-        ex      de, hl          ; HL = |result|
+        ex      de, hl                  ; HL = |result|
+.done_mag:
         pop     af
         or      a
         ret     z

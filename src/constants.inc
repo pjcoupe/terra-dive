@@ -6,8 +6,12 @@
 ; --- NextReg definitions ---
 NR_TURBO            EQU $07     ; Bits 1-0: 11 = 28 MHz
 NR_PERIPH3          EQU $08     ; Bit 6 = disable RAM/IO contention
+NR_L2_RAM_BANK      EQU $12     ; Layer 2 active 16 KB RAM bank
+NR_L2_SHADOW_BANK   EQU $13     ; Layer 2 shadow 16 KB RAM bank
 NR_TRANSP_GLOBAL    EQU $14     ; Global transparency colour ($E3 default)
 NR_SPRITE_LAYERS    EQU $15     ; Sprite enable, over-border, layer priority
+NR_L2_CLIP          EQU $18     ; Layer 2 clip window
+NR_L2_SCROLL_Y      EQU $17     ; Layer 2 Y-scroll (Copper 2x scanline doubling!)
 NR_CLIP_SPRITE      EQU $19     ; Sprite clip window
 NR_PAL_INDEX        EQU $40     ; Palette index (0..255)
 NR_PAL_CTRL         EQU $43     ; Palette select & auto-increment control
@@ -20,10 +24,13 @@ NR_COPPER_DATA8     EQU $60     ; Copper 8-bit data write
 NR_COPPER_ADDR_LO   EQU $61     ; Copper address LSB
 NR_COPPER_CTRL      EQU $62     ; Copper control + address MSB (bits 2-0)
 NR_COPPER_DATA16    EQU $63     ; Copper 16-bit atomic data write
+NR_L2_CONTROL       EQU $70     ; Layer 2 resolution control ($00 = 256x192 8-bit)
 
 ; --- Hardware I/O ports ---
 PORT_ULA            EQU $FE     ; Border colour (bits 2-0) & keyboard
 PORT_KEMPSTON       EQU $1F     ; Kempston joystick (R,L,D,U,F)
+PORT_DMA            EQU $6B     ; ZXN DMA control port
+PORT_LAYER2         EQU $123B   ; Layer 2 access & visibility port
 PORT_NEXTREG_SEL    EQU $243B   ; NextReg select
 PORT_NEXTREG_DAT    EQU $253B   ; NextReg read/write
 PORT_SPRITE_SLOT    EQU $303B   ; Sprite attribute / pattern slot select
@@ -38,7 +45,15 @@ PORT_SPRITE_PAT     EQU $5B     ; Sprite pattern upload
 ; MMU6 ($C000-$DFFF): Page 0  (Aligned LUTs, sprite buffer, sort buffers)
 ; MMU7 ($E000-$FFFF): Page 1  (Derived tables, state vars, stack, IM2)
 
-PAGE_STARTUP_ASSETS EQU 16      ; Temporary startup page (patterns & palette)
+PAGE_STARTUP_ASSETS EQU 16      ; Startup page A: sprite patterns 0..63 (8,192 B)
+PAGE_STARTUP_B      EQU 17      ; Startup page B: sprite patterns 64..99 + palettes (5,632 B)
+L2_BANK_A           EQU 9       ; Layer 2 Buffer A: 16 KB banks 9..11 (8 KB pages 18..23)
+L2_BANK_B           EQU 12      ; Layer 2 Buffer B: 16 KB banks 12..14 (8 KB pages 24..29)
+L2_PAGE_A           EQU 18
+L2_PAGE_B           EQU 24
+L2_TRANSP_COL       EQU $E3     ; Global transparency colour (reveals Copper sky!)
+L2_CX               EQU 128     ; Layer 2 center X (aligns with Sprite SCREEN_CX = 160)
+L2_CY               EQU 48      ; Layer 2 center Y in 256x96 (Copper 2x -> display line 96!)
 CANYON_FIRST_PAGE   EQU 32      ; First 8 KB page of banked canyon data
 CANYON_NUM_PAGES    EQU 16      ; 16 x 8 KB = 128 KB (pages 32..47, 65536 Z-loop)
 CANYON_PAGE_MASK    EQU 15      ; CANYON_NUM_PAGES - 1 (power of 2 for fast wrap)
@@ -48,11 +63,11 @@ SIN_LO              EQU $C000   ; 256 B: low bytes of signed 8.8 sine
 SIN_HI              EQU $C100   ; 256 B: high bytes of signed 8.8 sine
 INV_Z_LO            EQU $C200   ; 256 B: low bytes of unsigned 8.8 fov/z
 INV_Z_HI            EQU $C300   ; 256 B: high bytes of unsigned 8.8 fov/z
-RADIUS_TO_SPRITE    EQU $C400   ; 516 B: [pat, sx, sy, offset] x 129
+RADIUS_TO_SPRITE    EQU $C400   ; 516 B: [pat, sx, sy, offset] x 129 (for future enemy sprites)
 FOG_LUT             EQU $C700   ; 256 B: quantized depth -> (fog_row << 4)
-SPRITE_BUF          EQU $C800   ; 640 B: 128 sprites x 5 bytes staged for VBlank
+SPRITE_BUF          EQU $C800   ; 640 B: 128 hardware sprites (0..119 enemies, 120..127 HUD)
 
-; Active visible sphere pool (up to 120 canyon spheres; slots 120..127 = HUD)
+; Active visible hardware sprite pool (120 terrain/enemy slots; 120..127 = HUD)
 MAX_SPHERES         EQU 120
 VIS_ATTR0           EQU $CB00   ; 128 B (120 used): screen_x lo
 VIS_ATTR1           EQU $CB80   ; 128 B (120 used): screen_y lo
@@ -66,7 +81,8 @@ BUCKET_HEAD         EQU $CE00   ; 64 B: head index per depth bucket (0..63, $FF 
 RAD_ATTR3_LUT       EQU $CF00   ; 129 B: pre-baked $C0 | (pat >> 1)
 RAD_ATTR4_LUT       EQU $D000   ; 129 B: pre-baked $80 | ((pat&1)<<6) | (sx<<3) | (sy<<1)
 RAD_OFFSET_LUT      EQU $D100   ; 129 B: pre-baked center_offset_px (8,16,32,64)
-PROC_SECTION_BUF    EQU $D200   ; 112 B: 14 spheres x 8 bytes generated on-the-fly per section
+ROLL_ROT_PAT        EQU $D200   ; 256 B: cam_roll -> Attr3 offset (0, 8, or 16)
+ROLL_ROT_ATTR2      EQU $D300   ; 256 B: cam_roll -> Attr2 rot bits ($00, $0E, $0C, $02)
 
 ; --- Fixed RAM addresses in MMU7 (Page 1, $E000-$FFFF) ---
 VARS_BASE           EQU $E000
@@ -78,24 +94,24 @@ IM2_TABLE_ADDR      EQU $FD00
 ; Universal half-grid coordinates (hx, hz): 1 unit = 32 world units (x = hx<<5, z = hz<<5)
 SCREEN_CX           EQU 160     ; Center X in 320x256 over-border sprite space (32 + 128)
 SCREEN_CY           EQU 128     ; Center Y in 320x256 over-border sprite space (32 + 96)
-Z_NEAR              EQU 48      ; Minimum visible forward depth (seals bottom screen edge)
+Z_NEAR              EQU 16      ; Point-blank near clip (matches 0-distance collision!)
 Z_FAR               EQU 2040    ; Full horizon draw distance (outer LOD ring)
 Z_SHIFT             EQU 3       ; dz >> 3 -> 0..255 index into INV_Z_LUT / FOG_LUT
 
-RING0_SIZE          EQU 7       ; Pass 1: 7x7 high-res close+mid (S=32, D=64, step=1, craggy!)
+RING0_SIZE          EQU 7       ; Pass 1: 7x7 = 49 close small circles (S=32, D=64, step=1)
 RING0_HALF          EQU 3
 RING0_STEP          EQU 1
 
-RING1_SIZE          EQU 7       ; Pass 2: 7x7 outer-mid detail   (S=64, D=128, step=2, craggy!)
+RING1_SIZE          EQU 7       ; Pass 2: 7x7 mid-field ring (skips Ring-0 core, S=64, D=128)
 RING1_HALF          EQU 3
 RING1_STEP          EQU 2
 
-RING2_SIZE          EQU 9       ; Pass 3: 9x9 far horizon ring   (S=128, D=256, step=4)
+RING2_SIZE          EQU 9       ; Pass 3: 9x9 far horizon ring (skips Ring-1 core, S=128, D=256)
 RING2_HALF          EQU 4
 RING2_STEP          EQU 4
 
-; --- HUD pattern indices (uploaded after the 16 sphere patterns) ---
-PAT_HUD_RETICLE     EQU 16
-PAT_HUD_HORIZON     EQU 17
-PAT_HUD_SPEED       EQU 18
-PAT_HUD_CHEVRON     EQU 19
+; --- HUD pattern indices (slots 96..99, leaving 100..127 = 28 slots free for enemies!) ---
+PAT_HUD_RETICLE     EQU 96
+PAT_HUD_HORIZON     EQU 97
+PAT_HUD_SPEED       EQU 98
+PAT_HUD_CHEVRON     EQU 99

@@ -11,24 +11,33 @@
 ; and enables hardware sprites.
 ; ----------------------------------------------------------------------------
 sprites_init:
-        ; Temporarily map startup assets page (Page 16) into MMU4 ($8000-$9FFF)
+        ; 1a. Upload patterns 0..63 (8,192 B = 32 x 256 B) from Startup Page A (Page 16)
         nextreg NR_MMU4, PAGE_STARTUP_ASSETS
 
-        ; 1. Upload 16 land patterns (2,048 B) + 4 HUD patterns (512 B)
-        ;    + 16 blue water patterns (2,048 B) = 4,608 B (18 x 256 B)
-        ;    Select pattern slot 0 via port $303B
         ld      bc, PORT_SPRITE_SLOT
         xor     a
         out     (c), a
 
-        ld      hl, ASSET_SPHERES_4BIT  ; $8000 in Page 16
-        ld      e, 18                   ; 18 x 256 = 4,608 bytes
+        ld      hl, $8000
+        ld      e, 32                   ; 32 x 256 = 8,192 bytes (slots 0..63)
         ld      c, PORT_SPRITE_PAT
-.pat_block:
-        ld      b, 0                    ; 256 bytes per OTIR
+.pat_block_a:
+        ld      b, 0
         otir
         dec     e
-        jr      nz, .pat_block
+        jr      nz, .pat_block_a
+
+        ; 1b. Upload patterns 64..99 (4,608 B = 18 x 256 B) + palettes from Startup Page B (Page 17)
+        nextreg NR_MMU4, PAGE_STARTUP_B
+
+        ld      hl, $8000
+        ld      e, 18                   ; 18 x 256 = 4,608 bytes (slots 64..99)
+        ld      c, PORT_SPRITE_PAT
+.pat_block_b:
+        ld      b, 0
+        otir
+        dec     e
+        jr      nz, .pat_block_b
 
         ; 2. Upload Above-Water RGB333 sprite palette (512 bytes) -> Sprite Palette 0
         ;    Select Sprites First Palette (%00100000 = $20), auto-increment on (bit 7 = 0)
@@ -341,21 +350,30 @@ sprites_build_hud:
 
 ; ----------------------------------------------------------------------------
 ; sprites_upload_all
-; Streams all 128 sprites (640 bytes = 256 + 256 + 128) from SPRITE_BUF
-; to hardware port $57 starting at slot 0 ($303B = 0).
-; Must be called during VBlank for tear-free updates.
+; Streams all 128 sprites (640 bytes) from SPRITE_BUF to port $57 via Next DMA
+; ($6B) at 2 T-states/byte (~10x faster than OTIR!).
 ; ----------------------------------------------------------------------------
 sprites_upload_all:
         ld      bc, PORT_SPRITE_SLOT
         xor     a
         out     (c), a                  ; Select sprite slot 0
 
-        ld      hl, SPRITE_BUF
-        ld      c, PORT_SPRITE_ATTR
-        ld      b, 0                    ; 256 bytes
-        otir
-        ld      b, 0                    ; 256 bytes
-        otir
-        ld      b, 128                  ; 128 bytes (total = 640 bytes)
+        ld      hl, spr_dma_prog
+        ld      b, spr_dma_prog_end - spr_dma_prog
+        ld      c, PORT_DMA
         otir
         ret
+
+spr_dma_prog:
+        db      %10000011               ; WR6: Disable DMA
+        db      %01111101               ; WR0: A->B, Port A start + length
+        dw      SPRITE_BUF              ; Source: 640-byte staged sprite buffer
+        dw      640                     ; Length: 128 sprites x 5 bytes
+        db      %00010100               ; WR1: Port A = memory, INCREMENT
+        db      %00101000               ; WR2: Port B = I/O, FIXED address
+        db      %10101101               ; WR4: Continuous, Port B start
+        dw      PORT_SPRITE_ATTR        ; Dest: I/O port $0057
+        db      %10000010               ; WR5: Stop on end of block
+        db      %11001111               ; WR6: Load
+        db      %10000111               ; WR6: Enable DMA
+spr_dma_prog_end:

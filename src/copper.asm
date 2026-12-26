@@ -21,7 +21,6 @@ copper_update_horizon:
         ld      hl, prev_copper_uw
         cp      (hl)
         jr      nz, .rebuild
-        ; Above water is solid light blue — no need to rebuild on pitch change!
         or      a
         ret     z
         ld      a, (cam_pitch)
@@ -51,7 +50,7 @@ copper_update_horizon:
         ; --- Underwater: clean 2-tone Snell's Window (aquamarine top / deep teal below) ---
         ld      a, (cam_pitch)
         add     a, a
-        add     a, 72                   ; Critical angle cutoff slightly above horizon
+        add     a, 72
         cp      190
         jr      c, .uw_line_ok
         ld      a, 190

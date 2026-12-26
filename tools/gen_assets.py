@@ -25,7 +25,7 @@ OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # Projection & canyon constants (must match src/constants.inc)
 FOV = 160.0
 Z_SHIFT = 3          # dz >> 3 -> 0..255
-Z_NEAR = 48          # idx 6 (keeps foreground 8x row covering bottom screen edge!)
+Z_NEAR = 16          # idx 2 (spheres stay visible right up to point-blank 0 collision!)
 Z_FAR = 2040         # idx 255 (full horizon draw distance!)
 SLICE_DEPTH = 32     # world Z units per slice
 SPHERES_PER_SLICE = 8
@@ -59,29 +59,79 @@ def pack_4bit_pattern(grid: list[list[int]]) -> bytes:
     return bytes(out)
 
 
-def generate_spheres_4bit(color_idx: int = 7) -> bytes:
+def generate_spheres_4bit(color_idx: int = 7, shadow_idx: int = 6, angle_deg: float = 0.0) -> bytes:
     """
-    Generate 16 pre-rendered 4-bit solid circle patterns (16x16, 128 bytes each = 2,048 bytes).
-    Pattern k (0..15) represents nominal diameter size = k + 1 (1..16 px),
-    centered at (7.5, 7.5):
-      index 0         = transparent
-      index color_idx = solid fill (7 = land, 9 = water)
+    Generate 16 pre-rendered 4-bit jagged 2-tone rocky terrain patterns (16x16, 128 B each = 2,048 B).
+    Consistent organic rocky silhouette + sunlit/shadowed rock edge across all 16 sizes,
+    rotated CCW by angle_deg (0, 30, 60 deg) so combined with Next hardware 90-deg Attr2
+    rotation bits we get 12 smooth world-locked banking orientations (every 30 deg!).
     """
     data = bytearray()
     cx, cy = 7.5, 7.5
+    rad_ang = math.radians(angle_deg)
+    ca = math.cos(rad_ang)
+    sa = math.sin(rad_ang)
+
+    # Consistent normalized jagged rock profile (min ~0.75, max ~1.00 so always watertight!)
+    def rock_mod(theta: float) -> float:
+        raw = (
+            1.0
+            + 0.13 * math.sin(3.0 * theta + 0.4)
+            + 0.09 * math.cos(5.0 * theta - 0.7)
+            + 0.05 * math.sin(7.0 * theta + 1.1)
+        )
+        return raw / 1.24
 
     for k in range(16):
         size = k + 1
         rad = max(0.85, size * 0.5)
         grid = [[0] * 16 for _ in range(16)]
         for y in range(16):
+            dy = y - cy
             for x in range(16):
-                if math.hypot(x - cx, y - cy) <= rad:
-                    grid[y][x] = color_idx
+                dx = x - cx
+                dist = math.hypot(dx, dy)
+                if dist > rad:
+                    continue
+                # Rotate screen (dx, dy) back into unrotated world space (CCW by angle_deg)
+                lx = dx * ca - dy * sa
+                ly = dx * sa + dy * ca
+                if size >= 5:
+                    theta = math.atan2(ly, lx)
+                    eff_r = rad * rock_mod(theta)
+                else:
+                    eff_r = rad
+                if dist <= eff_r:
+                    # 2-tone sunlit (top-left) vs shadowed crag edge (bottom-right + strata)
+                    if size >= 5 and (
+                        (lx * 0.50 + ly * 0.86 > eff_r * 0.28)
+                        or (abs(ly - eff_r * 0.10) < max(0.6, eff_r * 0.13) and lx > -eff_r * 0.15)
+                    ):
+                        grid[y][x] = shadow_idx
+                    else:
+                        grid[y][x] = color_idx
         data.extend(pack_4bit_pattern(grid))
 
     assert len(data) == 2048
     return bytes(data)
+
+
+def generate_roll_rot_lut() -> bytes:
+    """
+    Generate 512-byte split LUT for 12-angle (30-deg) hardware+baked sprite roll rotation:
+      Bytes   0..255: ROLL_ROT_PAT[roll]   -> Attr3 offset (0, 8, or 16 for 0/30/60 deg)
+      Bytes 256..511: ROLL_ROT_ATTR2[roll] -> Attr2 rot bits ($00=0, $0E=90CCW, $0C=180, $02=270CCW)
+    """
+    pat_off = bytearray(256)
+    a2_bits = bytearray(256)
+    quad_a2 = [0x00, 0x0E, 0x0C, 0x02]
+    for roll in range(256):
+        idx = int(round((roll * 12.0) / 256.0)) % 12
+        quad = idx // 3
+        sub = idx % 3
+        pat_off[roll] = sub * 8          # 0, 8, or 16 (since Attr3 stores pattern >> 1)
+        a2_bits[roll] = quad_a2[quad]
+    return bytes(pat_off) + bytes(a2_bits)
 
 
 def generate_hud_4bit() -> bytes:
@@ -214,8 +264,20 @@ def generate_palette() -> bytes:
             elif col == 7:
                 r3, g3, b3 = col7_rgb333_rows[row]
                 data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
+            elif col == 6:
+                # Subtle shadowed rock edge for col 7 (fades cleanly to sky at step 3)
+                r3, g3, b3 = col7_rgb333_rows[row]
+                if (row % 4) < 3:
+                    r3, g3, b3 = max(0, r3 - 1), max(0, g3 - 1), max(0, b3 - 1)
+                data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
             elif col == 9:
                 r3, g3, b3 = col9_rgb333_rows[row]
+                data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
+            elif col == 8:
+                # Subtle shadowed rock / wave-trough edge for col 9 (fades cleanly to sky at step 3)
+                r3, g3, b3 = col9_rgb333_rows[row]
+                if (row % 4) < 3:
+                    r3, g3, b3 = max(0, r3 - 1), max(0, g3 - 1), max(0, b3 - 1)
                 data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
             else:
                 rr, rg, rb = rock_ramp[col]
@@ -257,6 +319,9 @@ def generate_palette_underwater() -> bytes:
                 data.extend(bytes((0, 0)))
             elif col in (7, 9):
                 data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
+            elif col in (6, 8):
+                sr3, sg3, sb3 = max(0, r3 - 1), max(0, g3 - 1), max(0, b3 - 1)
+                data.extend(bytes(((sr3 << 5) | (sg3 << 2) | (sb3 >> 1), sb3 & 1)))
             elif col in hud_uw:
                 hr, hg, hb = hud_uw[col]
                 data.extend(bytes(((hr << 5) | (hg << 2) | (hb >> 1), hb & 1)))
@@ -484,15 +549,147 @@ def generate_canyon_pages() -> bytes:
     return bytes(buf)
 
 
+def generate_l2_palette() -> bytes:
+    """
+    Generate Layer 2 First Palette (Above Water, 256 x RGB333 = 512 bytes):
+      Indices  0..31: 8 natural materials x 4 depth-fog steps (no $E3 collision!)
+        0..3  : Light Green (sunlit lowlands -> light sky blue mist)
+        4..7  : Medium Green (rolling hills -> mist)
+        8..11 : Dark Green (highlands -> mist)
+        12..15: Warm Mountain Brown (mountain flanks -> mist)
+        16..19: Deep Ocean / River Blue (sea at Y=0 -> horizon)
+        20..23: Yellow Sand Beach (gentle shore -> mist)
+        24..27: Dark Steep Mountain Brown (steep cliffs & pillars -> mist)
+        28..31: Light Rocky Brown (high summit tips -> mist)
+    """
+    mat_rgb333 = [
+        # 0..3: Light Green -> light sky blue mist
+        (2, 6, 1), (2, 6, 3), (3, 6, 5), (3, 5, 7),
+        # 4..7: Medium Green -> light sky blue mist
+        (1, 5, 1), (2, 5, 3), (3, 5, 5), (3, 5, 7),
+        # 8..11: Dark Green -> light sky blue mist
+        (0, 3, 1), (1, 4, 3), (2, 5, 5), (3, 5, 7),
+        # 12..15: Warm Mountain Brown -> light sky blue mist
+        (4, 2, 1), (4, 3, 3), (3, 4, 5), (3, 5, 7),
+        # 16..19: Deep Ocean Blue -> light sky blue horizon
+        (0, 1, 5), (1, 2, 5), (2, 4, 6), (3, 5, 7),
+        # 20..23: Yellow Sand Beach -> light sky blue mist
+        (6, 6, 2), (5, 6, 4), (4, 5, 5), (3, 5, 7),
+        # 24..27: Dark Steep Mountain Brown -> light sky blue mist
+        (3, 1, 0), (3, 2, 2), (3, 4, 5), (3, 5, 7),
+        # 28..31: Light Rocky Brown (summit tips) -> light sky blue mist
+        (5, 4, 2), (4, 4, 4), (4, 5, 5), (3, 5, 7),
+    ]
+    data = bytearray()
+    for i in range(256):
+        if i == 0xE3:
+            # Global transparency colour ($E3 -> RGB333 7,0,7) so unpainted L2 reveals Copper sky!
+            data.extend(bytes((0xE3, 0x01)))
+        elif i < len(mat_rgb333):
+            r3, g3, b3 = mat_rgb333[i]
+            data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
+        else:
+            data.extend(bytes((0, 0)))
+    assert len(data) == 512
+    return bytes(data)
+
+
+def generate_l2_palette_underwater() -> bytes:
+    """
+    Generate Layer 2 Second Palette (Underwater, cam_y < 0, 256 x RGB333 = 512 bytes):
+      Indices 0..31: 4-step murky brown -> deep aquamarine-teal ramp repeated across all 8 materials.
+    """
+    uw_4step = [
+        (3, 1, 0),  # step 0: closest dark murky brown seabed
+        (2, 2, 1),  # step 1: mid murky olive-brown
+        (0, 2, 3),  # step 2: deep ocean teal
+        (0, 3, 4),  # step 3: far aquamarine murk
+    ]
+    data = bytearray()
+    for i in range(256):
+        if i == 0xE3:
+            # Global transparency colour ($E3 -> RGB333 7,0,7) so unpainted L2 reveals Snell's Window!
+            data.extend(bytes((0xE3, 0x01)))
+        elif i < 32:
+            r3, g3, b3 = uw_4step[i & 3]
+            data.extend(bytes(((r3 << 5) | (g3 << 2) | (b3 >> 1), b3 & 1)))
+        else:
+            data.extend(bytes((0, 0)))
+    assert len(data) == 512
+    return bytes(data)
+
+
+def generate_unit_chord() -> bytes:
+    """256-entry quarter-circle profile: UNIT_CHORD[t] = round(255 * sqrt(1 - (t/256)^2))."""
+    out = bytearray(256)
+    for t in range(256):
+        u = t / 256.0
+        out[t] = min(255, int(round(255.0 * math.sqrt(max(0.0, 1.0 - u * u)))))
+    return bytes(out)
+
+
+def generate_inv_r16() -> bytes:
+    """512-byte split Lo/Hi table: INV_R16[r] = min(65535, 65536 // r) for r = 0..255."""
+    lo = bytearray(256)
+    hi = bytearray(256)
+    lo[0], hi[0] = 0xFF, 0xFF
+    for r in range(1, 256):
+        val = min(65535, 65536 // r)
+        lo[r] = val & 0xFF
+        hi[r] = (val >> 8) & 0xFF
+    return bytes(lo) + bytes(hi)
+
+
+def generate_voxel_slices() -> bytes:
+    """
+    Generate 32 front-to-back exponential depth slices for 64-column Voxel Space
+    on 256x96 Copper-doubled Layer 2 (6 bytes/slice = 192 bytes):
+      [z_lo, z_hi, scale_lo, scale_hi, fog_step, pad]
+    where:
+      z        = world depth (24 .. 1600)
+      scale_y  = unsigned 8.8 (FOV_Y / z), FOV_Y = 80 (for 96-row Layer 2)
+      fog_step = 0..3 depth haze step
+    """
+    out = bytearray()
+    num_slices = 32
+    z_min, z_max = 24.0, 1600.0
+    fov_y_u8 = 320.0  # FOV_Y (80 for 96-row L2) * 4 (world units per H_u8 step)
+    for s in range(num_slices):
+        t = s / float(num_slices - 1)
+        z = int(round(z_min * ((z_max / z_min) ** t)))
+        scale_88 = min(65535, int(round((fov_y_u8 * 256.0) / z)))
+        if s < 10:
+            fog = 0
+        elif s < 18:
+            fog = 1
+        elif s < 25:
+            fog = 2
+        else:
+            fog = 3
+        out.extend(struct.pack("<HHBB", z, scale_88, fog, 0))
+    assert len(out) == 192
+    return bytes(out)
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
 
     outputs = {
-        "spheres_4bit.bin": generate_spheres_4bit(7),
+        "spheres_a0.bin": generate_spheres_4bit(7, 6, 0.0),
+        "spheres_a30.bin": generate_spheres_4bit(7, 6, 30.0),
+        "spheres_a60.bin": generate_spheres_4bit(7, 6, 60.0),
+        "water_a0.bin": generate_spheres_4bit(9, 8, 0.0),
+        "water_a30.bin": generate_spheres_4bit(9, 8, 30.0),
+        "water_a60.bin": generate_spheres_4bit(9, 8, 60.0),
         "hud_4bit.bin": generate_hud_4bit(),
-        "water_4bit.bin": generate_spheres_4bit(9),
+        "roll_rot_lut.bin": generate_roll_rot_lut(),
         "palette.bin": generate_palette(),
         "palette_uw.bin": generate_palette_underwater(),
+        "l2_palette.bin": generate_l2_palette(),
+        "l2_palette_uw.bin": generate_l2_palette_underwater(),
+        "unit_chord.bin": generate_unit_chord(),
+        "inv_r16.bin": generate_inv_r16(),
+        "voxel_slices.bin": generate_voxel_slices(),
         "radius_lut.bin": generate_radius_lut(),
         "sin_lut.bin": generate_sin_lut(),
         "inv_z_lut.bin": generate_inv_z_lut(),
